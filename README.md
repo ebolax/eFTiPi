@@ -1,5 +1,7 @@
 # eFTiPi
 
+<img src="assets/icon/eftipi.png" width="128" alt="eFTiPi app icon">
+
 eFTiPi is a file transfer client for Macs with Apple Silicon. Browse
 local and remote folders side by side, drag files between them and track
 transfers across multiple server tabs.
@@ -11,7 +13,7 @@ Use stable Rust 1.101.0 or later with Cargo. To update an existing rustup
 installation, run `rustup update stable`. From the repository root, run
 
 ```sh
-cargo run --locked -p eftipi-app --bin eftipi
+cargo app
 ```
 
 For an optimized build, run `cargo build --locked --release -p eftipi-app`.
@@ -51,10 +53,45 @@ Site Manager to configure an endpoint and credentials.
 - Import sites from FileZilla or OpenSSH. Use passwords, SSH keys, an SSH agent
   or supported FIDO security keys.
 
-Saved passwords and key passphrases use macOS Keychain.
+## Adjust the layout
+
+The local and remote panes start at equal widths. Drag the divider to resize
+them, or choose **View → Equalize pane widths** to restore a 50/50 split.
+If the columns no longer fit, scroll horizontally to see the rest.
+
+In **Site Manager**, drag the divider to resize the site list or drag a window
+corner to resize the whole dialog. eFTiPi remembers both sizes and the main
+pane width in `ui.ron` across launches.
+
+## Saved sites and passwords
+
+eFTiPi stores site settings in `sites.toml` and layout preferences in `ui.ron`
+under `~/Library/Application Support/org.ebolax.eftipi/`. Passwords and SSH key
+passphrases stay in macOS Keychain. In Keychain Access, search for `eftipi`
+and match the account name to the site's `id` in `sites.toml`.
+
+Opening **Site Manager** and selecting a site leave Keychain untouched.
+An empty field marked **Unchanged unless edited** can still have a saved
+password. Connecting or duplicating a site can prompt for Keychain access.
+
+- To replace a password, type the new value and click **Save**.
+- To remove a password, click **Load from Keychain**, clear the field and
+  click **Save**.
+- If you cancel a Keychain prompt, the saved password stays intact. You can
+  retry the action when ready.
+
 Open **Help → About eFTiPi** to locate site settings, trusted certificates,
 known hosts and logs. eFTiPi keeps its own settings and keychain entries.
 It does not automatically migrate RustZilla profiles.
+
+## Keyboard shortcuts
+
+| Action | Shortcut |
+| --- | --- |
+| Refresh both sides | `Cmd+R` or `F5` |
+| Find files | `Cmd+F` |
+| New tab | `Cmd+T` |
+| Close tab | `Cmd+W` |
 
 ## Development
 

@@ -25,6 +25,7 @@ use crate::theme;
 use crate::transfers::{Direction, Exists, Item, NewItem, State, Transfers};
 
 const MAX_LOG: usize = 2000;
+const LOCAL_PANEL: &str = "local";
 
 /// What a dialog's button does once the dialog is gone.
 type Then = Box<dyn FnOnce(&mut App)>;
@@ -481,6 +482,13 @@ impl App {
     }
 
     fn connect_site(&mut self, ctx: &egui::Context, site: &Site, secret: Option<String>) {
+        let secret = match crate::secrets::resolve(site, secret) {
+            Ok(secret) => secret,
+            Err(error) => {
+                self.dialog = Some(Dialog::Message(error));
+                return;
+            }
+        };
         if self.busy() {
             self.new_tab();
         }
@@ -489,7 +497,6 @@ impl App {
             let dir = site_manager::expand_home(&site.local_dir);
             self.list_local(&dir);
         }
-        let secret = secret.or_else(|| crate::secrets::load(&site.id));
         let auth = match site.logon {
             Logon::Normal => Auth::Password(secret.unwrap_or_default()),
             Logon::AskPassword | Logon::Anonymous | Logon::AwsProfile => {
@@ -1128,6 +1135,11 @@ impl App {
             let view = ui.menu_button("View", |ui| {
                 ui.set_min_width(200.0);
                 ui.checkbox(&mut self.settings.show_log, "Message log");
+                if ui.button("Equalize pane widths").clicked() {
+                    // Let the panel use its half-width default again.
+                    ctx.data_mut(|data| data.remove::<egui::PanelState>(LOCAL_PANEL.into()));
+                    ui.close();
+                }
                 ui.separator();
                 ui.weak("Theme");
                 for (pref, label) in [
@@ -1153,7 +1165,7 @@ impl App {
                     self.toggle_sync();
                 }
                 ui.separator();
-                if icons::menu_item(ui, Icon::Refresh, "Refresh both sides", true) {
+                if icons::menu_item(ui, Icon::Refresh, "Refresh both sides   Cmd+R", true) {
                     self.refresh_both();
                     ui.close();
                 }
@@ -1413,7 +1425,7 @@ impl App {
             }
             ui.separator();
             let connected = self.tab.state == ConnState::Connected;
-            if icons::icon_button(ui, Icon::Refresh, "Refresh both sides (F5)").clicked() {
+            if icons::icon_button(ui, Icon::Refresh, "Refresh both sides (Cmd+R)").clicked() {
                 self.refresh_both();
             }
             let log_tip = if self.settings.show_log {
@@ -2782,6 +2794,13 @@ impl App {
         {
             return;
         }
+        if ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::COMMAND, egui::Key::R)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::F5)
+        }) {
+            self.refresh_both();
+            return;
+        }
         let pane = match self.tab.focus {
             Side::Local => &mut self.tab.local,
             Side::Remote => &mut self.tab.remote,
@@ -2789,9 +2808,6 @@ impl App {
         let selection = pane.selected();
         let mut actions = Vec::new();
         ctx.input(|i| {
-            if i.key_pressed(egui::Key::F5) {
-                actions.push(Action::Refresh);
-            }
             if i.key_pressed(egui::Key::Backspace) {
                 actions.push(Action::Up);
             }
@@ -3013,7 +3029,7 @@ impl eframe::App for App {
         let width = ui.available_width();
         let pane_frame =
             egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::same(8));
-        let local = egui::Panel::left("local")
+        let local = egui::Panel::left(LOCAL_PANEL)
             .resizable(true)
             .default_size(width / 2.0)
             .size_range(260.0..=(width - 260.0).max(260.0))

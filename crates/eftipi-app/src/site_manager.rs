@@ -21,11 +21,48 @@ pub enum Outcome {
     Close,
 }
 
+/// An untouched field must never be interpreted as a request to delete a password.
+#[derive(Default)]
+struct SecretEdit {
+    value: String,
+    unloaded: bool,
+    changed: bool,
+}
+
+impl SecretEdit {
+    fn ui(&mut self, ui: &mut Ui, id: &str, hint: &str, error: &mut Option<String>) {
+        ui.horizontal(|ui| {
+            let pending = self.unloaded && self.value.is_empty();
+            let edit = egui::TextEdit::singleline(&mut self.value)
+                .id_salt(id)
+                .password(true)
+                .desired_width(220.0)
+                .hint_text(if pending {
+                    "Unchanged unless edited"
+                } else {
+                    hint
+                });
+            if ui.add(edit).changed() {
+                self.changed = !self.unloaded || !self.value.is_empty();
+            }
+            if pending && !self.changed && ui.button("Load from Keychain").clicked() {
+                match secrets::load(id) {
+                    Ok(value) => {
+                        self.value = value.unwrap_or_default();
+                        self.unloaded = false;
+                        *error = None;
+                    }
+                    Err(e) => *error = Some(e),
+                }
+            }
+        });
+    }
+}
+
 pub struct SiteManager {
     sites: Vec<Site>,
     selected: Option<usize>,
-    /// Passwords or passphrases by site id, as loaded or edited.
-    secrets: HashMap<String, String>,
+    secrets: HashMap<String, SecretEdit>,
     /// Sites deleted: their secrets go too.
     deleted: Vec<String>,
     /// Whether a key file is a security key's, by path.
@@ -51,41 +88,54 @@ impl SiteManager {
             .filter(|s| s.logon == Logon::KeyFile)
             .map(|s| (s.key_file.clone(), key_kind(&expand_home(&s.key_file))))
             .collect();
+        let secrets = sites
+            .iter()
+            .filter(|s| matches!(s.logon, Logon::Normal | Logon::KeyFile))
+            .map(|s| {
+                (
+                    s.id.clone(),
+                    SecretEdit {
+                        unloaded: true,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
         Self {
             sites,
             selected,
-            secrets: HashMap::new(),
+            secrets,
             deleted: Vec::new(),
             key_kinds,
             error: None,
         }
     }
 
-    fn secret(&mut self, id: &str) -> &mut String {
-        self.secrets
-            .entry(id.to_owned())
-            .or_insert_with(|| secrets::load(id).unwrap_or_default())
+    fn secret(&self, site: &Site) -> Result<Option<String>, String> {
+        let supplied = self
+            .secrets
+            .get(&site.id)
+            .filter(|edit| !edit.unloaded || edit.changed)
+            .map(|edit| edit.value.clone());
+        secrets::resolve(site, supplied)
     }
 
-    /// Stores the secrets of the sites, forgets the deleted ones'.
     fn save_secrets(&mut self) -> Result<(), String> {
-        for id in self.deleted.drain(..) {
-            secrets::forget(&id);
-        }
-        let mut problem = None;
         for site in &self.sites {
-            let Some(secret) = self.secrets.get(&site.id) else {
-                continue;
-            };
-            let keep = match site.logon {
-                Logon::Normal | Logon::KeyFile => secret.as_str(),
-                Logon::AskPassword | Logon::Agent | Logon::Anonymous | Logon::AwsProfile => "",
-            };
-            if let Err(e) = secrets::store(&site.id, keep) {
-                problem = Some(e);
+            if let Some(edit) = self.secrets.get_mut(&site.id)
+                && edit.changed
+                && matches!(site.logon, Logon::Normal | Logon::KeyFile)
+            {
+                secrets::store(&site.id, &edit.value)?;
+                edit.changed = false;
+                edit.unloaded = false;
             }
         }
-        problem.map_or(Ok(()), Err)
+        while let Some(id) = self.deleted.last() {
+            secrets::forget(id)?;
+            self.deleted.pop();
+        }
+        Ok(())
     }
 
     pub fn ui(&mut self, ctx: &egui::Context) -> Option<Outcome> {
@@ -95,7 +145,7 @@ impl SiteManager {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_size([760.0, 470.0])
+            .default_size([872.0, 470.0])
             .show(ctx, |ui| {
                 outcome = self.contents(ui);
             });
@@ -124,10 +174,7 @@ impl SiteManager {
                     if ui.add(theme::secondary_button("Save")).clicked() {
                         match self.save_secrets() {
                             Ok(()) => outcome = Some(Outcome::Save(self.sites.clone())),
-                            Err(e) => {
-                                self.error = Some(e);
-                                outcome = Some(Outcome::Save(self.sites.clone()));
-                            }
+                            Err(e) => self.error = Some(e),
                         }
                     }
                     if ui
@@ -135,12 +182,16 @@ impl SiteManager {
                         .clicked()
                     {
                         let site = self.sites[self.selected.expect("a site")].clone();
-                        let secret = match site.logon {
-                            Logon::Normal | Logon::KeyFile => Some(self.secret(&site.id).clone()),
-                            _ => None,
+                        let secret = match self.secret(&site) {
+                            Ok(secret) => secret,
+                            Err(e) => {
+                                self.error = Some(e);
+                                return;
+                            }
                         };
                         if let Err(e) = self.save_secrets() {
-                            tracing::warn!("{e}");
+                            self.error = Some(e);
+                            return;
                         }
                         outcome = Some(Outcome::SaveAndConnect(
                             self.sites.clone(),
@@ -150,8 +201,16 @@ impl SiteManager {
                     }
                 });
             });
-        egui::Panel::left("site-manager-list")
-            .default_size(220.0)
+        // Window resizing measures minimum content in a narrow sizing pass.
+        // Keep that measurement separate from the saved divider position.
+        let list_id = if ui.is_sizing_pass() {
+            "site-manager-list-measure"
+        } else {
+            "site-manager-list"
+        };
+        egui::Panel::left(list_id)
+            .resizable(true)
+            .default_size(264.0)
             .frame(egui::Frame::NONE.inner_margin(egui::Margin {
                 left: 0,
                 right: 10,
@@ -175,10 +234,23 @@ impl SiteManager {
                         && let Some(i) = self.selected
                     {
                         let mut copy = self.sites[i].clone();
-                        let secret = self.secret(&copy.id).clone();
+                        let secret = match self.secret(&copy) {
+                            Ok(value) => value.unwrap_or_default(),
+                            Err(e) => {
+                                self.error = Some(e);
+                                return;
+                            }
+                        };
                         copy.id = crate::config::new_id();
                         copy.name = format!("Copy of {}", copy.name);
-                        self.secrets.insert(copy.id.clone(), secret);
+                        self.secrets.insert(
+                            copy.id.clone(),
+                            SecretEdit {
+                                changed: !secret.is_empty(),
+                                value: secret,
+                                unloaded: false,
+                            },
+                        );
                         self.sites.insert(i + 1, copy);
                         self.selected = Some(i + 1);
                     }
@@ -258,7 +330,7 @@ impl SiteManager {
                 .entry(path.clone())
                 .or_insert_with(|| key_kind(&expand_home(&path)))
         });
-        let mut secret = self.secret(&id).clone();
+        let secret = self.secrets.entry(id.clone()).or_default();
         let site = &mut self.sites[index];
         let user_before = site.user.clone();
         egui::Grid::new("site-form")
@@ -395,11 +467,7 @@ impl SiteManager {
                 match site.logon {
                     Logon::Normal => {
                         ui.label(if s3 { "Secret key:" } else { "Password:" });
-                        ui.add(
-                            egui::TextEdit::singleline(&mut secret)
-                                .password(true)
-                                .desired_width(220.0),
-                        );
+                        secret.ui(ui, &id, "", &mut self.error);
                         ui.end_row();
                     }
                     Logon::KeyFile => {
@@ -459,12 +527,7 @@ impl SiteManager {
                         } else {
                             "if the key file has one"
                         };
-                        ui.add(
-                            egui::TextEdit::singleline(&mut secret)
-                                .password(true)
-                                .desired_width(220.0)
-                                .hint_text(hint),
-                        );
+                        secret.ui(ui, &id, hint, &mut self.error);
                         ui.end_row();
                     }
                     Logon::Agent => {
@@ -531,9 +594,6 @@ impl SiteManager {
                 });
                 ui.end_row();
             });
-        if *self.secrets.get(&id).unwrap_or(&String::new()) != secret {
-            self.secrets.insert(id, secret);
-        }
     }
 }
 
@@ -585,4 +645,53 @@ pub fn expand_home(path: &str) -> PathBuf {
         return home.join(rest);
     }
     PathBuf::from(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keychain_changes_require_an_edit_and_failed_writes_can_be_retried() {
+        let site = Site::default();
+        let id = site.id.clone();
+        secrets::store(&id, "original").unwrap();
+        let mut manager = SiteManager::new(vec![site.clone()], None);
+        secrets::DENY_ACCESS.set(true);
+        assert!(manager.secret(&site).is_err());
+        manager.save_secrets().unwrap();
+        let edit = manager.secrets.get_mut(&id).unwrap();
+        edit.value = "replacement".into();
+        edit.changed = true;
+        assert!(manager.save_secrets().is_err());
+        secrets::DENY_ACCESS.set(false);
+        assert!(secrets::load(&id).unwrap().as_deref() == Some("original"));
+        manager.save_secrets().unwrap();
+        assert!(secrets::load(&id).unwrap().as_deref() == Some("replacement"));
+        let edit = manager.secrets.get_mut(&id).unwrap();
+        edit.value.clear();
+        edit.changed = true;
+        manager.save_secrets().unwrap();
+        assert!(secrets::load(&id).unwrap().is_none());
+    }
+
+    #[test]
+    fn only_password_and_key_file_logons_read_keychain() {
+        let mut site = Site::default();
+        secrets::DENY_ACCESS.set(true);
+        for logon in [
+            Logon::Anonymous,
+            Logon::Agent,
+            Logon::AskPassword,
+            Logon::AwsProfile,
+        ] {
+            site.logon = logon;
+            assert!(secrets::resolve(&site, None).unwrap().is_none());
+        }
+        for logon in [Logon::Normal, Logon::KeyFile] {
+            site.logon = logon;
+            assert!(secrets::resolve(&site, None).is_err());
+        }
+        secrets::DENY_ACCESS.set(false);
+    }
 }

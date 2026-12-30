@@ -2,5 +2,6 @@
 target = "aarch64-apple-darwin"
 
 [alias]
+app = "run --locked -p eftipi-app --bin eftipi"
 # The build behind cargo-packager's beforePackagingCommand.
 package-build = "build --release -p eftipi-app"

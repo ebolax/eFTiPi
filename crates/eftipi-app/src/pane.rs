@@ -335,7 +335,7 @@ impl Pane {
                         actions.push(Action::Mkdir);
                     }
                     ui.separator();
-                    if icons::icon_button(ui, Icon::Refresh, "Refresh (F5)").clicked() {
+                    if icons::icon_button(ui, Icon::Refresh, "Refresh").clicked() {
                         actions.push(Action::Refresh);
                     }
                     if icons::icon_button(ui, Icon::Home, "Home directory").clicked() {
@@ -407,7 +407,9 @@ impl Pane {
                 self.empty_state(ui, &message, enabled, &mut actions);
                 return;
             }
-            self.table(ui, enabled, &mut actions);
+            egui::ScrollArea::horizontal()
+                .auto_shrink([false, false])
+                .show(ui, |ui| self.table(ui, enabled, &mut actions));
         });
         let from_other_side = egui::DragAndDrop::payload::<DragPayload>(ui.ctx())
             .is_some_and(|p| p.side != self.side);

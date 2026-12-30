@@ -1,63 +1,80 @@
 //! Site passwords and key passphrases in the OS keychain, never in files.
-//! Tests keep them in memory: a keychain can block (or prompt) on a
-//! headless machine, and tests mustn't touch the user's.
+//! Tests use only an in-memory store, even when access fails.
 
-use tracing::warn;
+use crate::config::{Logon, Site};
+
+#[cfg(not(test))]
+fn entry(site: &str) -> keyring::Result<keyring::Entry> {
+    keyring::Entry::new("eftipi", site)
+}
 
 #[cfg(test)]
-static TEST_STORE: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
-
-const SERVICE: &str = "eftipi";
-
-fn entry(site: &str) -> Option<keyring::Entry> {
-    keyring::Entry::new(SERVICE, site)
-        .inspect_err(|e| warn!("keychain unavailable: {e}"))
-        .ok()
+thread_local! {
+    static TEST_STORE: std::cell::RefCell<std::collections::HashMap<String, String>> = Default::default();
+    pub(crate) static DENY_ACCESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-pub fn load(site: &str) -> Option<String> {
+const READ_ERROR: &str =
+    "Keychain access was canceled or failed. The saved password was not changed.";
+
+/// Only a missing entry means that there is no saved password.
+pub fn load(site: &str) -> Result<Option<String>, String> {
     #[cfg(test)]
-    {
-        TEST_STORE
-            .lock()
-            .ok()?
-            .iter()
-            .find(|(s, _)| s == site)
-            .map(|(_, p)| p.clone())
-    }
+    let result = if DENY_ACCESS.get() {
+        Err(keyring::Error::NoDefaultStore)
+    } else {
+        TEST_STORE.with_borrow(|store| store.get(site).cloned().ok_or(keyring::Error::NoEntry))
+    };
     #[cfg(not(test))]
-    {
-        entry(site)?.get_password().ok()
+    let result = entry(site).and_then(|e| e.get_password());
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(_) => Err(READ_ERROR.into()),
     }
 }
 
-/// Stores the secret, or forgets it when it is empty. The error says why
-/// the keychain doesn't keep it.
+/// Resolve a password only when an action needs it, before changing tabs or saving.
+pub fn resolve(site: &Site, supplied: Option<String>) -> Result<Option<String>, String> {
+    if !matches!(site.logon, Logon::Normal | Logon::KeyFile) {
+        return Ok(None);
+    }
+    if supplied.is_some() {
+        return Ok(supplied);
+    }
+    Ok(Some(load(&site.id)?.unwrap_or_default()))
+}
+
 pub fn store(site: &str, secret: &str) -> Result<(), String> {
     if secret.is_empty() {
-        forget(site);
-        return Ok(());
+        return forget(site);
     }
     #[cfg(test)]
     {
-        let mut store = TEST_STORE.lock().map_err(|e| e.to_string())?;
-        store.retain(|(s, _)| s != site);
-        store.push((site.to_owned(), secret.to_owned()));
+        if DENY_ACCESS.get() {
+            return Err("Keychain write denied".into());
+        }
+        TEST_STORE.with_borrow_mut(|store| store.insert(site.to_owned(), secret.to_owned()));
         Ok(())
     }
     #[cfg(not(test))]
-    keyring::Entry::new(SERVICE, site)
-        .and_then(|entry| entry.set_password(secret))
-        .map_err(|e| format!("the keychain didn't keep the password: {e}"))
+    entry(site)
+        .and_then(|e| e.set_password(secret))
+        .map_err(|_| "Could not save the password in Keychain.".into())
 }
 
-pub fn forget(site: &str) {
+pub fn forget(site: &str) -> Result<(), String> {
     #[cfg(test)]
-    if let Ok(mut store) = TEST_STORE.lock() {
-        store.retain(|(s, _)| s != site);
-        return;
+    {
+        if DENY_ACCESS.get() {
+            return Err("Keychain deletion denied".into());
+        }
+        TEST_STORE.with_borrow_mut(|store| store.remove(site));
+        Ok(())
     }
-    if let Some(entry) = entry(site) {
-        let _ = entry.delete_credential();
+    #[cfg(not(test))]
+    match entry(site).and_then(|e| e.delete_credential()) {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(_) => Err("Could not remove the password from Keychain.".into()),
     }
 }

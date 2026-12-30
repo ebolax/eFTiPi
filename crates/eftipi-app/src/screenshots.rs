@@ -362,6 +362,106 @@ fn security_key_prompts() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn drag(harness: &mut Harness<'_, App>, divider: egui::Pos2, target: egui::Pos2) {
+    harness.hover_at(divider);
+    harness.drag_at(divider);
+    harness.run_steps(2);
+    harness.hover_at(target);
+    harness.run_steps(2);
+    harness.drop_at(target);
+    harness.run_steps(3);
+}
+
+#[test]
+fn site_manager_remembers_sizes() {
+    let mut harness = harness(true);
+    harness.state_mut().sites = vec![Site {
+        protocol: Protocol::Ftp,
+        ..Site::default()
+    }];
+    let window = |ctx: &egui::Context| {
+        ctx.memory(|m| m.area_rect(egui::Id::new(Some("Site Manager"))).unwrap())
+    };
+    let list = |ctx: &egui::Context| {
+        egui::PanelState::load(ctx, "site-manager-list".into())
+            .unwrap()
+            .outer_rect
+    };
+    harness.state_mut().open_site_manager(None);
+    harness.run_steps(5);
+    let initial = window(&harness.ctx);
+    assert_eq!(initial.size(), egui::vec2(872.0, 470.0));
+    assert!((list(&harness.ctx).width() - 264.0).abs() < 1.0);
+
+    let corner = initial.right_bottom() - egui::vec2(2.0, 2.0);
+    drag(&mut harness, corner, corner + egui::vec2(60.0, 40.0));
+    assert!((list(&harness.ctx).width() - 264.0).abs() < 1.0);
+    let divider = list(&harness.ctx).right_center();
+    drag(&mut harness, divider, divider + egui::vec2(30.0, 0.0));
+    let resized = window(&harness.ctx).size();
+    assert!(resized.x > initial.width() && resized.y > initial.height());
+    assert!((list(&harness.ctx).width() - 294.0).abs() < 1.0);
+
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(3);
+    assert!(harness.state().site_manager.is_none());
+    struct SavedMemory(Option<String>);
+    impl eframe::Storage for SavedMemory {
+        fn get_string(&self, _: &str) -> Option<String> {
+            self.0.clone()
+        }
+        fn set_string(&mut self, _: &str, value: String) {
+            self.0 = Some(value);
+        }
+        fn remove_string(&mut self, _: &str) {
+            self.0 = None;
+        }
+        fn flush(&mut self) {}
+    }
+    let mut saved = SavedMemory(None);
+    harness
+        .ctx
+        .memory(|m| eframe::set_value(&mut saved, "egui", m));
+    let sites = harness.state().sites.clone();
+    drop(harness);
+    let mut harness = self::harness(true);
+    harness.state_mut().sites = sites;
+    harness
+        .ctx
+        .memory_mut(|m| *m = eframe::get_value(&saved, "egui").unwrap());
+    harness.state_mut().open_site_manager(None);
+    harness.run_steps(5);
+    assert_eq!(window(&harness.ctx).size(), resized);
+    assert!((list(&harness.ctx).width() - 294.0).abs() < 1.0);
+}
+
+#[test]
+fn equalize_pane_widths() {
+    let mut harness = harness(true);
+    let panel = |ctx: &egui::Context| {
+        egui::PanelState::load(ctx, LOCAL_PANEL.into())
+            .unwrap()
+            .outer_rect
+    };
+    harness.run_steps(3);
+    assert_eq!(panel(&harness.ctx).width(), 640.0);
+
+    let divider = panel(&harness.ctx).right_center();
+    let target = divider - egui::vec2(100.0, 0.0);
+    drag(&mut harness, divider, target);
+    assert_eq!(panel(&harness.ctx).width(), 540.0);
+
+    // A saved width takes precedence over the default until reset.
+    harness.set_size(egui::vec2(820.0, 800.0));
+    harness.run_steps(3);
+    assert_eq!(panel(&harness.ctx).width(), 540.0);
+    harness.get_by_label("View").click();
+    harness.run_steps(2);
+    harness.get_by_label("Equalize pane widths").click();
+    harness.run_steps(3);
+    assert_eq!(panel(&harness.ctx).width(), 410.0);
+}
+
 #[test]
 fn hovering_another_menu_switches_to_it() {
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -542,4 +642,37 @@ fn edit_a_remote_file_and_upload_it_again() {
     assert!(!copy.exists());
     harness.state_mut().disconnect();
     let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn canceled_keychain_access_keeps_saved_password() {
+    use crate::secrets;
+
+    let mut harness = harness(true);
+    let site = Site {
+        host: "example.invalid".into(),
+        ..Site::default()
+    };
+    let id = site.id.clone();
+    secrets::store(&id, "test-only").unwrap();
+    secrets::DENY_ACCESS.set(true);
+    harness.state_mut().sites = vec![site];
+    harness.state_mut().open_site_manager(None);
+    harness.run_steps(5);
+    harness.get_by_label("Load from Keychain").click();
+    harness.run_steps(3);
+    assert!(
+        harness
+            .query_by_label_contains("Keychain access was canceled")
+            .is_some()
+    );
+    harness.get_by_label("Connect").click();
+    harness.run_steps(3);
+    assert!(harness.state().site_manager.is_some());
+    assert!(harness.state().tab.site.is_none());
+    harness.get_by_label("Save").click();
+    harness.run_steps(3);
+    assert!(harness.state().site_manager.is_none());
+    secrets::DENY_ACCESS.set(false);
+    assert!(secrets::load(&id).unwrap().as_deref() == Some("test-only"));
 }

@@ -1,0 +1,7 @@
+/target
+/AGENTS.md
+YAPILACAK.md
+*.code-workspace
+/artifacts/
+/.vscode/
+.DS_Store

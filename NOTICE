@@ -1,0 +1,13 @@
+eFTiPi
+Copyright (c) 2026 eFTiPi contributors
+
+This project is derived from RustZilla 0.2.1.
+Copyright (c) 2026 Remo Laubacher
+https://github.com/ortic/RustZilla/tree/7ba827225bc034b5919f34f43aafb0de811a97d0
+
+The eFTiPi contributors changed the application identity, storage paths,
+package names, distribution metadata and documentation. The original
+client code and artwork are credited to the upstream project.
+
+eFTiPi uses RustZilla under its MIT license option and is distributed
+under the MIT License. See LICENSE for the full text.

@@ -1,0 +1,63 @@
+[package]
+name = "eftipi-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Fast, native SFTP, FTP(S), WebDAV and S3 client"
+authors = ["eFTiPi contributors"]
+
+[[bin]]
+name = "eftipi"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+directories.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui_extras = { workspace = true, features = ["svg"] }
+# Draws the window icon from assets/icon/eftipi.svg.
+resvg = { version = "0.45", default-features = false }
+keyring.workspace = true
+rfd = { version = "0.17", default-features = false }
+# FileZilla's sitemanager.xml, for importing its sites.
+roxmltree = "0.21"
+eftipi-remote.workspace = true
+serde.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+eftipi-remote = { workspace = true, features = ["test-server"] }
+egui_kittest = { version = "0.36", features = ["eframe", "wgpu", "snapshot"] }
+
+# Installers and packages: `cargo packager --release -p eftipi-app`.
+[package.metadata.packager]
+productName = "eFTiPi"
+identifier = "org.eftipi.eftipi"
+publisher = "eFTiPi contributors"
+copyright = "Copyright © 2026 Remo Laubacher and eFTiPi contributors"
+category = "Utility"
+description = "Fast, native SFTP, FTP(S), WebDAV and S3 client"
+longDescription = """
+eFTiPi moves files between your computer and servers over SFTP, FTP,
+FTPS, WebDAV and S3, with the layout FileZilla users know. It logs in with
+passwords, key files, the SSH agent and FIDO security keys such as
+YubiKeys."""
+licenseFile = "../../LICENSE"
+# `cargo build --release -p eftipi-app`, an alias in .cargo/config.toml.
+beforePackagingCommand = "cargo package-build"
+outDir = "../../target/packages"
+binariesDir = "../../target/aarch64-apple-darwin/release"
+icons = ["../../assets/icon/eftipi.icns"]
+resources = ["../../README.md", "../../NOTICE", "../../LICENSE"]
+
+[[package.metadata.packager.binaries]]
+path = "eftipi"
+main = true
+
+[package.metadata.packager.macos]
+minimumSystemVersion = "11.0"

@@ -17,9 +17,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 directories.workspace = true
 eframe.workspace = true
 egui.workspace = true
-egui_extras = { workspace = true, features = ["svg"] }
-# Draws the window icon from assets/icon/eftipi.svg.
-resvg = { version = "0.45", default-features = false }
+egui_extras = { workspace = true, features = ["image", "svg"] }
 keyring.workspace = true
 rfd = { version = "0.17", default-features = false }
 # FileZilla's sitemanager.xml, for importing its sites.
@@ -30,7 +28,17 @@ toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+# Native Dock image for unbundled development runs.
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSImage", "NSResponder"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSBundle", "NSData"] }
+
+[build-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+
 [dev-dependencies]
+# Render the built-in toolbar and file icons in tests.
+resvg = { version = "0.45", default-features = false }
 eftipi-remote = { workspace = true, features = ["test-server"] }
 egui_kittest = { version = "0.36", features = ["eframe", "wgpu", "snapshot"] }
 
@@ -49,10 +57,10 @@ passwords, key files, the SSH agent and FIDO security keys such as
 YubiKeys."""
 licenseFile = "../../LICENSE"
 # `cargo build --release -p eftipi-app`, an alias in .cargo/config.toml.
-beforePackagingCommand = "cargo package-build"
+beforePackagingCommand = "env EFTIPI_BUNDLE_ICON=../../target/eftipi.icns cargo package-build"
 outDir = "../../target/packages"
 binariesDir = "../../target/aarch64-apple-darwin/release"
-icons = ["../../assets/icon/eftipi.icns"]
+icons = ["../../target/eftipi.icns"]
 resources = ["../../README.md", "../../NOTICE", "../../LICENSE"]
 
 [[package.metadata.packager.binaries]]

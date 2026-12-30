@@ -1772,7 +1772,7 @@ dependencies = [
 
 [[package]]
 name = "eftipi-app"
-version = "0.2.2"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1782,7 +1782,11 @@ dependencies = [
  "egui",
  "egui_extras",
  "egui_kittest",
+ "image",
  "keyring",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "resvg",
  "rfd",
  "roxmltree 0.21.3",
@@ -1794,7 +1798,7 @@ dependencies = [
 
 [[package]]
 name = "eftipi-remote"
-version = "0.2.2"
+version = "0.2.5"
 dependencies = [
  "aes",
  "async-trait",
@@ -1899,6 +1903,7 @@ dependencies = [
  "ahash",
  "egui",
  "enum-map",
+ "image",
  "itertools",
  "log",
  "mime_guess2",

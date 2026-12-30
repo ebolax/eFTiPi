@@ -33,13 +33,13 @@ build_package() (
         scripts/set-version.sh "$version"
     fi
     scripts/set-version.sh "$version" --check
-    cargo build --locked -p eftipi-app --bin eftipi --release --target "$target" --target-dir "$cache"
+    EFTIPI_BUNDLE_ICON="$stage/eftipi.icns" cargo build --locked -p eftipi-app --bin eftipi --release --target "$target" --target-dir "$cache"
 
     app="$stage/image/eFTiPi.app"
     contents="$app/Contents"
     mkdir -p "$contents/MacOS" "$contents/Resources"
     install -m 755 "$cache/$target/release/eftipi" "$contents/MacOS/eftipi"
-    cp LICENSE NOTICE README.md assets/icon/eftipi.icns "$contents/Resources/"
+    cp LICENSE NOTICE README.md "$stage/eftipi.icns" "$contents/Resources/"
 
     cat > "$contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

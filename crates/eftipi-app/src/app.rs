@@ -2463,8 +2463,8 @@ impl App {
                     ui.vertical_centered(|ui| {
                         ui.add(
                             egui::Image::new(egui::ImageSource::Bytes {
-                                uri: "bytes://eftipi-app-icon.svg".into(),
-                                bytes: egui::load::Bytes::Static(crate::APP_ICON.as_bytes()),
+                                uri: "bytes://eftipi-app-icon.png".into(),
+                                bytes: egui::load::Bytes::Static(crate::APP_ICON),
                             })
                             .fit_to_exact_size(egui::vec2(88.0, 88.0)),
                         );

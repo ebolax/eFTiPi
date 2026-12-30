@@ -70,7 +70,8 @@ fn run(
             .with_inner_size([1280.0, 860.0])
             .with_min_inner_size([760.0, 480.0])
             .with_drag_and_drop(true)
-            .with_icon(window_icon()),
+            // An empty icon tells eframe to preserve the native bundle icon.
+            .with_icon(egui::IconData::default()),
         persistence_path: paths.as_ref().map(|p| p.data_dir.join("ui.ron")),
         ..Default::default()
     };
@@ -78,42 +79,29 @@ fn run(
         "eftipi",
         options,
         Box::new(move |cc| {
+            set_unbundled_icon();
             started.store(true, Ordering::SeqCst);
             Ok(Box::new(app::App::new(cc, paths)))
         }),
     )
 }
 
-/// The application icon, drawn from its SVG.
-pub fn window_icon() -> egui::IconData {
-    use resvg::{tiny_skia, usvg};
-    const SIZE: u32 = 256;
-    let tree = usvg::Tree::from_str(APP_ICON, &usvg::Options::default())
-        .expect("the app icon is valid SVG");
-    let mut pixmap = tiny_skia::Pixmap::new(SIZE, SIZE).expect("a pixmap");
-    let scale = SIZE as f32 / tree.size().width();
-    resvg::render(
-        &tree,
-        tiny_skia::Transform::from_scale(scale, scale),
-        &mut pixmap.as_mut(),
-    );
-    // tiny-skia's pixels are premultiplied.
-    let rgba = pixmap
-        .pixels()
-        .iter()
-        .flat_map(|p| {
-            let c = p.demultiply();
-            [c.red(), c.green(), c.blue(), c.alpha()]
-        })
-        .collect();
-    egui::IconData {
-        rgba,
-        width: SIZE,
-        height: SIZE,
-    }
-}
+const APP_ICON: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.png"));
 
-pub const APP_ICON: &str = include_str!("../../../assets/icon/eftipi.svg");
+fn set_unbundled_icon() {
+    use objc2::{AnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::{NSBundle, NSData};
+
+    if NSBundle::mainBundle().bundleIdentifier().is_some() {
+        return;
+    }
+    let mtm = MainThreadMarker::new().expect("the UI runs on the main thread");
+    let icon = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(APP_ICON))
+        .expect("valid app icon");
+    // SAFETY: AppKit receives a non-null, owned image on the main thread.
+    unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&icon)) };
+}
 
 /// Logs to stderr and to `<data dir>/logs/eftipi.log`. `RUST_LOG`
 /// overrides the filter.
@@ -144,57 +132,12 @@ fn init_logging(paths: Option<&Paths>) {
         .init();
 }
 
-/// Writes the icons of the packages from `assets/icon/eftipi.svg`:
-/// `EFTIPI_WRITE_ICONS=1 cargo test -p eftipi-app write_icons`.
-#[cfg(test)]
-mod icon_files {
-    use resvg::{tiny_skia, usvg};
-
-    fn png(size: u32) -> Vec<u8> {
-        let tree = usvg::Tree::from_str(super::APP_ICON, &usvg::Options::default()).unwrap();
-        let mut pixmap = tiny_skia::Pixmap::new(size, size).unwrap();
-        let scale = size as f32 / tree.size().width();
-        resvg::render(
-            &tree,
-            tiny_skia::Transform::from_scale(scale, scale),
-            &mut pixmap.as_mut(),
-        );
-        pixmap.encode_png().unwrap()
-    }
-
-    /// An .icns of PNG images.
-    fn icns() -> Vec<u8> {
-        let mut body = Vec::new();
-        for (kind, size) in [
-            (b"icp4", 16),
-            (b"icp5", 32),
-            (b"ic07", 128),
-            (b"ic08", 256),
-            (b"ic09", 512),
-            (b"ic10", 1024),
-        ] {
-            let image = png(size);
-            body.extend(kind);
-            body.extend(((image.len() + 8) as u32).to_be_bytes());
-            body.extend(image);
-        }
-        let mut out = b"icns".to_vec();
-        out.extend(((body.len() + 8) as u32).to_be_bytes());
-        out.extend(body);
-        out
-    }
-
-    #[test]
-    fn write_icons() {
-        // Always: the icon renders.
-        assert!(png(32).starts_with(b"\x89PNG"));
-        if std::env::var_os("EFTIPI_WRITE_ICONS").is_none() {
-            return;
-        }
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icon");
-        for size in [16, 24, 32, 48, 64, 128, 256, 512, 1024] {
-            std::fs::write(dir.join(format!("eftipi-{size}.png")), png(size)).unwrap();
-        }
-        std::fs::write(dir.join("eftipi.icns"), icns()).unwrap();
-    }
+#[test]
+fn app_icon_has_transparent_rounded_edges() {
+    let icon = eframe::icon_data::from_png_bytes(APP_ICON).unwrap();
+    assert_eq!((icon.width, icon.height), (1024, 1024));
+    let alpha = |x: usize, y: usize| icon.rgba[4 * (y * 1024 + x) + 3];
+    assert_eq!(alpha(512, 0), 0);
+    assert_eq!(alpha(110, 110), 0);
+    assert!(alpha(512, 512) > 0);
 }

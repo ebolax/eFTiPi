@@ -23,6 +23,38 @@ Press `Cmd+,` to open **Settings…**.
 
 [![ReadRichards Reader](screenshot1.png)](screenshot1.png)
 
+## Install with Homebrew
+
+Install the [eFTiPi cask](https://github.com/ebolax/homebrew-tap/blob/main/Casks/eftipi.rb) with [Homebrew](https://brew.sh/).
+
+```sh
+brew install --cask ebolax/tap/eftipi
+```
+
+The fully qualified name [grants trust to this cask](https://docs.brew.sh/Tap-Trust). You can install it without granting trust to the entire tap.
+
+| Task | Command |
+| --- | --- |
+| Upgrade | `brew upgrade --cask ebolax/tap/eftipi` |
+| Uninstall | `brew uninstall --cask ebolax/tap/eftipi` |
+
+### Install from a DMG or ZIP
+
+Download the Apple Silicon DMG or ZIP from [GitHub Releases](https://github.com/ebolax/eFTiPi/releases/latest). Open the DMG and drag **eFTiPi** onto the **Applications** shortcut, or extract the ZIP and move `eFTiPi.app` to **Applications**.
+
+This README describes the current source tree. The Homebrew cask and published releases may have fewer features. To try the current source, see [Build and run](#build-and-run).
+
+## First launch and Gatekeeper
+
+The [packaging script](scripts/release.sh) signs `eFTiPi.app` with an ad hoc signature and skips Apple notarization. Gatekeeper may block a downloaded copy on first launch.
+
+1. Open **eFTiPi** from **Applications** in Finder. If it opens, you’re done.
+2. If macOS cannot verify the developer or check the app for malicious software, dismiss the alert. Continue only if you trust the source and are confident the app is intact.
+3. Open **System Settings → Privacy & Security**. Under **Security**, find the notice for eFTiPi and click **Open Anyway**.
+4. Authenticate if prompted and confirm **Open**.
+
+**If macOS says the app is damaged or will harm your Mac, stop.** Do not override that warning. See Apple’s [Safely open apps on your Mac](https://support.apple.com/en-us/102445) for guidance.
+
 ## Connect to a server
 
 Enter a server address in Quickconnect, supply the login details and connect.

@@ -45,6 +45,8 @@ struct Settings {
     exists: Exists,
     parallel: usize,
     show_log: bool,
+    log_height: Option<f32>,
+    queue_height: Option<f32>,
     quick_host: String,
     quick_user: String,
     quick_port: String,
@@ -83,6 +85,8 @@ impl Default for Settings {
             exists: Exists::Ask,
             parallel: 2,
             show_log: true,
+            log_height: None,
+            queue_height: None,
             quick_host: String::new(),
             quick_user: String::new(),
             quick_port: String::new(),
@@ -650,17 +654,13 @@ impl App {
                     // Transfers for this server waiting in other tabs (or
                     // left from the last run) run here.
                     let name = connection.name().to_owned();
-                    let mut moved = Vec::new();
                     for index in (0..self.tabs.len()).filter(|&i| i != self.active) {
                         let other = self.tab_at(index);
                         let served = other.state == ConnState::Connected
                             && other.connection.as_ref().is_some_and(|c| c.name() == name);
                         if !served {
-                            moved.extend(other.transfers.take_waiting(&name));
+                            other.transfers.move_waiting_to(&name, &self.tab.transfers);
                         }
-                    }
-                    if !moved.is_empty() {
-                        self.tab.transfers.add(&name, moved);
                     }
                     self.tab.connection = Some(connection);
                     self.tab.state = ConnState::Connected;
@@ -1738,20 +1738,6 @@ impl App {
                         .transfers
                         .start(connection, self.settings.parallel, ui.ctx().clone());
                 }
-                ui.separator();
-                let mut policy = self.settings.exists;
-                egui::ComboBox::from_id_salt("exists-policy")
-                    .selected_text(policy.label())
-                    .width(170.0)
-                    .show_ui(ui, |ui| {
-                        for option in Exists::ALL {
-                            ui.selectable_value(&mut policy, option, option.label());
-                        }
-                    });
-                if policy != self.settings.exists {
-                    self.set_policy(policy);
-                }
-                ui.label(RichText::new("If the file exists").color(ui.visuals().weak_text_color()));
             });
         });
         let shown = match self.queue_tab {
@@ -2525,11 +2511,13 @@ impl App {
         };
         let waiting = items
             .iter()
-            .filter(|(t, i)| *t == tab && matches!(i.state, State::Asking(_)))
+            .filter(|(t, i)| {
+                *t == tab && i.batch == item.batch && matches!(i.state, State::Asking(_))
+            })
             .count();
         let mut decided = None;
         let mut cancel = false;
-        egui::Modal::new(egui::Id::new("exists")).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::new("exists")).show(ctx, |ui| {
             ui.set_width(560.0);
             let name = path::file_name(&item.remote).to_owned();
             header(
@@ -2599,10 +2587,12 @@ impl App {
                 ui.radio_value(&mut self.exists_choice, option, option.label());
             }
             ui.add_space(4.0);
-            let all = if waiting > 1 {
+            let all = if waiting == 2 {
+                "Do this for the other file too".to_owned()
+            } else if waiting > 2 {
                 format!("Do this for the other {} files too", waiting - 1)
             } else {
-                "Do this for the next files too".to_owned()
+                "Apply to remaining conflicts in this transfer".to_owned()
             };
             ui.checkbox(&mut self.exists_all, all);
             buttons(ui, |ui| {
@@ -2614,16 +2604,15 @@ impl App {
                 }
             });
         });
-        if let Some(action) = decided {
-            self.tab_at(tab)
-                .transfers
-                .decide(item.id, action, self.exists_all);
-            if self.exists_all {
-                self.settings.exists = action;
-                self.exists_all = false;
-            }
-        } else if cancel {
+        let escape = modal.is_top_modal
+            && !modal.any_popup_open
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if cancel || escape {
+            self.exists_all = false;
             self.tab_at(tab).transfers.cancel(item.id);
+        } else if let Some(action) = decided {
+            let all = std::mem::take(&mut self.exists_all);
+            self.tab_at(tab).transfers.decide(item.id, action, all);
         }
     }
 
@@ -3075,10 +3064,6 @@ impl App {
         if action == Outcome::Save {
             return;
         }
-        if let Some(index) = manager.incomplete() {
-            manager.select_draft(index);
-            return;
-        }
         let site = match action {
             Outcome::Connect(index) => Some(manager.sites[index].clone()),
             _ => None,
@@ -3088,6 +3073,21 @@ impl App {
             self.connect_site(&self.ctx.clone(), &site);
         }
     }
+}
+
+// Keep the preferred height independent of egui's last (possibly clipped)
+// panel rectangle. Existing layouts supply the initial height on upgrade.
+fn panel_height(ui: &Ui, id: &str, saved: Option<f32>, default: f32) -> f32 {
+    let id = egui::Id::new(id);
+    let previous = egui::PanelState::load(ui.ctx(), id).map(|state| state.size().y);
+    let height = saved
+        .or(previous)
+        .filter(|h| h.is_finite())
+        .unwrap_or(default);
+    if previous.is_some_and(|h| h != height) {
+        ui.data_mut(|data| data.remove::<egui::PanelState>(id));
+    }
+    height
 }
 
 impl eframe::App for App {
@@ -3130,9 +3130,11 @@ impl eframe::App for App {
             .frame(theme::toolbar_frame(ui.style()))
             .show(ui, |ui| self.toolbar(ui, &ctx));
         if self.settings.show_log {
-            egui::Panel::top("log")
+            let height = panel_height(ui, "log", self.settings.log_height, 120.0);
+            let available = ui.available_height();
+            let log = egui::Panel::top("log")
                 .resizable(true)
-                .default_size(120.0)
+                .default_size(height)
                 .size_range(40.0..=600.0)
                 .frame(
                     egui::Frame::NONE
@@ -3140,16 +3142,24 @@ impl eframe::App for App {
                         .inner_margin(egui::Margin::symmetric(10, 6)),
                 )
                 .show(ui, |ui| self.log_ui(ui));
+            if log.response.rect.height() < available {
+                self.settings.log_height = Some(log.response.rect.height());
+            }
         }
         egui::Panel::bottom("status")
             .frame(theme::status_frame(ui.style()))
             .show(ui, |ui| self.status_bar(ui));
-        egui::Panel::bottom("queue")
+        let height = panel_height(ui, "queue", self.settings.queue_height, 200.0);
+        let available = ui.available_height();
+        let queue = egui::Panel::bottom("queue")
             .resizable(true)
-            .default_size(200.0)
+            .default_size(height)
             .size_range(80.0..=600.0)
             .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::same(8)))
             .show(ui, |ui| self.queue_ui(ui));
+        if queue.response.rect.height() < available {
+            self.settings.queue_height = Some(queue.response.rect.height());
+        }
         egui::Panel::top("tabs")
             .frame(
                 egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin {

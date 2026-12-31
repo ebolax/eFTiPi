@@ -178,12 +178,23 @@ fn run(params: Params, start_dir: String, commands: Receiver<Command>, emit: imp
                 let mut alive = true;
                 let mut dirs = Vec::new();
                 for (target, is_dir) in targets {
-                    log(LogKind::Command, format!("delete {target}"));
                     let result = if is_dir {
-                        worker.sftp.remove_all(&target, &|| false)
+                        worker
+                            .sftp
+                            .remove_all_with_progress(&target, &|| false, &mut |dir| {
+                                log(LogKind::Response, format!("Deleted {dir}"));
+                            })
                     } else {
                         worker.sftp.remove_file(&target)
-                    };
+                    }
+                    .map_err(|mut error| {
+                        error.message = if error.message.contains(&target) {
+                            format!("Delete failed: {}", error.message)
+                        } else {
+                            format!("Failed to delete {target}: {}", error.message)
+                        };
+                        error
+                    });
                     if !worker.check(result) {
                         alive = false;
                         break;

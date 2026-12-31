@@ -490,8 +490,15 @@ impl Session for WebDavSession {
     }
 
     /// DELETE of a collection deletes what it holds too.
-    fn remove_all(&mut self, path: &str, _cancel: &dyn Fn() -> bool) -> Result<(), Error> {
-        self.remove_dir(path)
+    fn remove_all_with_progress(
+        &mut self,
+        path: &str,
+        _cancel: &dyn Fn() -> bool,
+        removed: &mut dyn FnMut(&str),
+    ) -> Result<(), Error> {
+        self.remove_dir(path)?;
+        removed(path);
+        Ok(())
     }
 
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Error> {

@@ -1,5 +1,5 @@
 //! The Site Manager: saved servers, how to log in to them, and where to
-//! start. Only committed sites and drafts with a host are written to disk.
+//! start. New sites are saved after the first edit, even without a host.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -68,7 +68,7 @@ pub struct SiteManager {
     pub error: Option<String>,
     drafts: std::collections::HashSet<String>,
     delete: Option<usize>,
-    save_at: Option<f64>,
+    editing: Option<egui::Id>,
     saved: bool,
 }
 
@@ -110,36 +110,13 @@ impl SiteManager {
             error: None,
             drafts: Default::default(),
             delete: None,
-            save_at: None,
+            editing: None,
             saved: false,
         }
     }
 
-    fn draft(&self, site: &Site) -> bool {
-        self.drafts.contains(&site.id) && site.host.trim().is_empty()
-    }
-
     pub fn ready_sites(&self) -> impl Iterator<Item = &Site> {
-        self.sites.iter().filter(|s| !self.draft(s))
-    }
-
-    pub fn incomplete(&self) -> Option<usize> {
-        self.sites.iter().position(|site| {
-            self.draft(site)
-                && (self
-                    .secrets
-                    .get(&site.id)
-                    .is_some_and(|edit| !edit.value.is_empty())
-                    || *site
-                        != Site {
-                            id: site.id.clone(),
-                            ..Site::default()
-                        })
-        })
-    }
-
-    pub fn select_draft(&mut self, index: usize) {
-        self.selected = Some(index);
+        self.sites.iter().filter(|s| !self.drafts.contains(&s.id))
     }
 
     pub fn unchanged(&self, sites: &[Site]) -> bool {
@@ -151,14 +128,13 @@ impl SiteManager {
 
     pub fn committed(&mut self, sites: &[Site]) {
         for site in sites {
-            self.drafts.remove(&site.id);
             let edit = self.secrets.entry(site.id.clone()).or_default();
             edit.source = Some(site.id.clone());
             edit.changed = false;
         }
         self.saved = true;
         self.error = None;
-        self.save_at = None;
+        self.editing = None;
     }
 
     pub fn add_imports(&mut self, sites: &[Site]) {
@@ -191,7 +167,7 @@ impl SiteManager {
 
     pub fn ui(&mut self, ctx: &egui::Context) -> Option<Outcome> {
         if ctx.input(|i| i.viewport().close_requested()) {
-            self.save_at = None;
+            self.editing = None;
             return Some(Outcome::Quit);
         }
         let mut outcome = None;
@@ -242,16 +218,13 @@ impl SiteManager {
         if self.selected != previous || self.sites.len() != count {
             outcome.get_or_insert(Outcome::Save);
         }
-        if let Some(deadline) = self.save_at {
-            let remaining = deadline - ctx.input(|input| input.time);
-            if remaining <= 0.0 {
-                outcome.get_or_insert(Outcome::Save);
-            } else {
-                ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
-            }
+        if let Some(id) = self.editing
+            && !ctx.memory(|m| m.has_focus(id))
+        {
+            outcome.get_or_insert(Outcome::Save);
         }
         if outcome.is_some() {
-            self.save_at = None;
+            self.editing = None;
         }
         outcome
     }
@@ -279,18 +252,26 @@ impl SiteManager {
                         connect = self.selected;
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let size = egui::TextStyle::Body.resolve(ui.style()).size - 2.0;
                         if let Some(error) = &self.error {
-                            ui.colored_label(ui.visuals().error_fg_color, "Save failed")
-                                .on_hover_text(error);
+                            ui.colored_label(
+                                ui.visuals().error_fg_color,
+                                RichText::new("Save failed").size(size),
+                            )
+                            .on_hover_text(error);
                             if ui.button("Retry").clicked() {
                                 outcome = Some(Outcome::Save);
                             }
-                        } else if self.selected.is_some_and(|i| self.draft(&self.sites[i])) {
-                            ui.weak("Enter a host to save this site, or discard it with Delete.");
-                        } else if self.save_at.is_some() {
-                            ui.weak("Saving…");
+                        } else if self.editing.is_some() {
+                            ui.label(RichText::new("Unsaved changes").size(size).weak());
                         } else if self.saved {
-                            ui.weak("✓ Saved");
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.add(
+                                Icon::Success
+                                    .mono(ui.visuals().weak_text_color())
+                                    .fit_to_exact_size(egui::Vec2::splat(size)),
+                            );
+                            ui.label(RichText::new("Saved").size(size).weak());
                         }
                     });
                 });
@@ -312,7 +293,14 @@ impl SiteManager {
                 bottom: 0,
             }))
             .show(ui, |ui| {
-                let mut scroll_to_top = false;
+                // ScrollArea persists its offset across launches. This marker only
+                // lives in the current app session, even when the window closes.
+                let seen = egui::Id::new("site-manager-list-seen");
+                let mut scroll_to_top =
+                    !ui.is_sizing_pass() && ui.data(|data| data.get_temp::<()>(seen).is_none());
+                if scroll_to_top {
+                    ui.data_mut(|data| data.insert_temp(seen, ()));
+                }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     if icons::icon_text_button(ui, Icon::Plus, "New site").clicked() {
@@ -335,9 +323,6 @@ impl SiteManager {
                         let edit = self.secrets.get(&copy.id).cloned().unwrap_or_default();
                         copy.id = crate::config::new_id();
                         copy.name = format!("Copy of {}", copy.name);
-                        if copy.host.trim().is_empty() {
-                            self.drafts.insert(copy.id.clone());
-                        }
                         self.secrets.insert(copy.id.clone(), edit);
                         self.sites.insert(i + 1, copy);
                         self.selected = Some(i + 1);
@@ -437,7 +422,14 @@ impl SiteManager {
             let before = self.sites[index].clone();
             if self.form(ui, index) || before != self.sites[index] {
                 self.error = None;
-                self.save_at = Some(ui.input(|i| i.time) + 1.0);
+                self.drafts.remove(&before.id);
+                // Only text input waits for blur. Buttons and selectors commit immediately.
+                self.editing = ui
+                    .memory(|m| m.focused())
+                    .filter(|id| egui::TextEdit::load_state(ui.ctx(), *id).is_some());
+                if self.editing.is_none() {
+                    outcome.get_or_insert(Outcome::Save);
+                }
                 ui.ctx().request_repaint();
             }
         });

@@ -48,7 +48,11 @@ Site Manager to configure an endpoint and credentials.
 ## Work with files
 
 - Queue folders, set speed limits, retry failed transfers and resume where supported.
-- Choose how to handle existing files, compare folders and search remote directories.
+- Set the default for existing files in **Transfer → If the target file exists**.
+  With **Ask**, applying an answer to other files affects only the current
+  copy operation, including files in subfolders. Press Escape to cancel just
+  the transfer shown in the dialog.
+- Compare folders and search remote directories.
 - Edit a remote file locally and review the prompt to upload your changes.
 - Import sites from FileZilla or OpenSSH. Use passwords, SSH keys, an SSH agent
   or supported FIDO security keys.
@@ -71,9 +75,19 @@ eFTiPi remembers them separately for each side. Double-click any column
 divider to restore that pane’s default proportions. If the columns reach
 their minimum widths, scroll horizontally to see the rest.
 
+Drag the bottom edge of the message log or the top edge of the transfer
+queue to resize them. eFTiPi saves both heights separately in `ui.ron`.
+Hiding the log keeps its preferred height.
+
 In **Site Manager**, drag the divider to resize the site list or drag a window
 corner to resize the whole dialog. eFTiPi remembers both sizes and the main
-pane split in `ui.ron` across launches.
+pane split in `ui.ron` across launches. The site list keeps its scroll position
+when you reopen Site Manager and starts at the top after an app restart.
+
+During remote deletion, the message log shows **Deleted** and the path of
+each directory the server confirms it removed. Successful file deletions
+are silent. Failed file and directory deletions appear in red with the
+server error. WebDAV reports a collection as one item.
 
 ## Saved sites and passwords
 
@@ -84,11 +98,12 @@ Site names, hosts and usernames remain readable. Edit connection details in
 **Site Manager**. Editing authenticated fields directly in the file can
 prevent the saved passwords from opening.
 
-Site Manager saves edits one second after you stop typing. Switching sites,
+Site Manager saves text when the field loses focus. Other controls save
+immediately. Switching sites,
 connecting, closing the window (including Escape) or quitting saves pending
 changes immediately. Duplicating a site or confirming a deletion also saves
-immediately. A new site needs a host. Empty drafts are discarded on close,
-and partially filled drafts stay open until you enter a host or delete them.
+immediately. Editing any field is enough to save a new site. A host is only
+required to connect. Untouched drafts are discarded on close.
 If saving fails or you cancel the unlock prompt, your edits stay in the
 window. Choose **Retry** to save them.
 

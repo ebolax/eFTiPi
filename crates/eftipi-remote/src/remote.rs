@@ -271,18 +271,30 @@ pub trait Session: Send {
     /// Deletes the directory `path` with everything in it. Links are
     /// deleted, not followed.
     fn remove_all(&mut self, path: &str, cancel: &dyn Fn() -> bool) -> Result<(), Error> {
+        self.remove_all_with_progress(path, cancel, &mut |_| {})
+    }
+
+    /// Reports directories after successful removal, children first.
+    fn remove_all_with_progress(
+        &mut self,
+        path: &str,
+        cancel: &dyn Fn() -> bool,
+        removed: &mut dyn FnMut(&str),
+    ) -> Result<(), Error> {
         for entry in self.list(path)? {
             if cancel() {
                 return Err(Error::cancelled());
             }
             let child = path::join(path, &entry.name);
             if entry.is_dir() && !entry.symlink {
-                self.remove_all(&child, cancel)?;
+                self.remove_all_with_progress(&child, cancel, removed)?;
             } else {
                 self.remove_file(&child)?;
             }
         }
-        self.remove_dir(path)
+        self.remove_dir(path)?;
+        removed(path);
+        Ok(())
     }
 
     /// The files and directories under `dir`, as paths relative to it,

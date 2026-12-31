@@ -87,6 +87,8 @@ impl State {
 #[derive(Debug, Clone)]
 pub struct Item {
     pub id: u64,
+    /// The first ID allocated for this copy operation, shared by its descendants.
+    pub batch: u64,
     pub direction: Direction,
     /// The server the remote path is on, as the connection names it.
     pub server: String,
@@ -97,7 +99,7 @@ pub struct Item {
     pub size: u64,
     pub done: u64,
     pub state: State,
-    /// How to treat an existing target, if the user decided for this file.
+    /// Override for this file or its copy operation.
     pub exists: Option<Exists>,
     pub started: Option<Instant>,
     /// Where the transfer started, for the speed of a resumed one.
@@ -218,12 +220,11 @@ impl Transfers {
     pub fn add_with(&self, server: &str, items: Vec<NewItem>, exists: Option<Exists>) -> Vec<u64> {
         let mut queue = self.queue();
         let mut ids = Vec::new();
+        let batch = queue.next_id;
         for new in items {
             let id = queue.next_id;
             queue.next_id += 1;
-            let mut item = item(id, server, new);
-            item.exists = exists;
-            queue.items.push(item);
+            queue.items.push(item(id, batch, server, new, exists));
             ids.push(id);
         }
         drop(queue);
@@ -276,25 +277,27 @@ impl Transfers {
         }
     }
 
-    /// Takes the transfers that wait for `server` out of the queue, for a
-    /// tab connected to it to run them.
-    pub fn take_waiting(&self, server: &str) -> Vec<NewItem> {
-        let mut queue = self.queue();
-        let mut taken = Vec::new();
-        queue.items.retain(|i| {
-            let waiting = i.state == State::Queued && i.server == server;
-            if waiting {
-                taken.push(NewItem {
-                    direction: i.direction,
-                    local: i.local.clone(),
-                    remote: i.remote.clone(),
-                    is_dir: i.is_dir,
-                    size: i.size,
-                });
-            }
-            !waiting
-        });
-        taken
+    /// Move waiting items without merging independent copy operations.
+    pub fn move_waiting_to(&self, server: &str, destination: &Transfers) {
+        let waiting: Vec<_> = self
+            .queue()
+            .items
+            .extract_if(.., |i| i.state == State::Queued && i.server == server)
+            .collect();
+        if waiting.is_empty() {
+            return;
+        }
+        // IDs are local to each queue. Preserve both ordering and per-file answers.
+        let mut batches = std::collections::HashMap::new();
+        let mut queue = destination.queue();
+        for mut item in waiting {
+            item.id = queue.next_id;
+            queue.next_id += 1;
+            item.batch = *batches.entry(item.batch).or_insert(item.id);
+            queue.items.push(item);
+        }
+        drop(queue);
+        destination.shared.wake.notify_all();
     }
 
     /// What's still to do, to keep for the next run: with the server.
@@ -346,21 +349,27 @@ impl Transfers {
             .retain(|i| i.id != id || i.state == State::Active);
     }
 
-    /// The user's answer for a file that exists; with `all`, for the others
-    /// that wait and the ones to come.
+    /// Apply the answer to one file or the rest of its copy operation.
     pub fn decide(&self, id: u64, action: Exists, all: bool) {
         let mut queue = self.queue();
-        if all {
-            queue.policy = action;
-            for item in &mut queue.items {
-                if matches!(item.state, State::Asking(_)) {
+        let Some(current) = queue.item(id) else {
+            return;
+        };
+        let batch = current.batch;
+        for item in &mut queue.items {
+            if item.id != id && !(all && item.batch == batch) {
+                continue;
+            }
+            match item.state {
+                State::Asking(_) => {
                     item.exists = Some(action);
                     item.state = State::Queued;
                 }
+                State::Queued | State::Active if item.exists.is_none() => {
+                    item.exists = Some(action);
+                }
+                _ => {}
             }
-        } else if let Some(item) = queue.item(id) {
-            item.exists = Some(action);
-            item.state = State::Queued;
         }
         drop(queue);
         self.shared.wake.notify_all();
@@ -373,9 +382,10 @@ impl Drop for Transfers {
     }
 }
 
-fn item(id: u64, server: &str, new: NewItem) -> Item {
+fn item(id: u64, batch: u64, server: &str, new: NewItem, exists: Option<Exists>) -> Item {
     Item {
         id,
+        batch,
         direction: new.direction,
         server: server.to_owned(),
         local: new.local,
@@ -384,7 +394,7 @@ fn item(id: u64, server: &str, new: NewItem) -> Item {
         size: new.size,
         done: 0,
         state: State::Queued,
-        exists: None,
+        exists,
         started: None,
         resumed_from: 0,
         finished_at: None,
@@ -488,6 +498,10 @@ fn finish(shared: &Shared, id: u64, outcome: Outcome) {
     match outcome {
         Outcome::Done => item.state = State::Done,
         Outcome::Skipped(why) => item.state = State::Skipped(why),
+        // A parallel worker may have started before the batch decision.
+        Outcome::Ask(_) if item.exists.is_some_and(|action| action != Exists::Ask) => {
+            item.state = State::Queued;
+        }
         Outcome::Ask(conflict) => item.state = State::Asking(conflict),
         Outcome::Failed(e) => item.state = State::Failed(e),
         Outcome::Cancelled => item.state = State::Cancelled,
@@ -497,11 +511,14 @@ fn finish(shared: &Shared, id: u64, outcome: Outcome) {
             item.started = None;
         }
         Outcome::Expanded(children) => {
+            let (batch, exists) = (item.batch, item.exists);
             item.state = State::Done;
             for (position, new) in (index + 1..).zip(children) {
                 let id = queue.next_id;
                 queue.next_id += 1;
-                queue.items.insert(position, self::item(id, &server, new));
+                queue
+                    .items
+                    .insert(position, self::item(id, batch, &server, new, exists));
             }
         }
     }
@@ -808,6 +825,66 @@ mod tests {
     }
 
     #[test]
+    fn apply_to_all_stays_in_the_current_batch() {
+        let transfers = Transfers::new(Exists::Ask);
+        let file = |name: &str| NewItem {
+            direction: Direction::Download,
+            local: PathBuf::from(name),
+            remote: format!("/{name}"),
+            is_dir: false,
+            size: 1,
+        };
+        let conflict = || {
+            Outcome::Ask(Conflict {
+                source_size: 1,
+                source_modified: None,
+                target_size: 1,
+                target_modified: None,
+            })
+        };
+        let ids = transfers.add_with(
+            "server",
+            vec![
+                file("a"),
+                file("b"),
+                file("c"),
+                file("d"),
+                NewItem {
+                    is_dir: true,
+                    ..file("dir")
+                },
+            ],
+            None,
+        );
+        let other = transfers.add_with("server", vec![file("other")], None)[0];
+        for id in [ids[0], ids[1], other] {
+            finish(&transfers.shared, id, conflict());
+        }
+        transfers.queue().item(ids[2]).unwrap().state = State::Active;
+        transfers.decide(ids[0], Exists::Skip, true);
+        finish(&transfers.shared, ids[2], conflict());
+        finish(
+            &transfers.shared,
+            ids[4],
+            Outcome::Expanded(vec![file("dir/child")]),
+        );
+        transfers.add("server", vec![file("next")]);
+        let queue = transfers.queue();
+        assert_eq!(queue.policy, Exists::Ask);
+        for item in &queue.items {
+            if item.id == other {
+                assert!(matches!(item.state, State::Asking(_)));
+                assert_eq!(item.exists, None);
+            } else if item.remote == "/next" {
+                assert_eq!(item.exists, None);
+            } else if !item.is_dir {
+                assert_eq!(item.exists, Some(Exists::Skip));
+                assert_eq!(item.state, State::Queued);
+            }
+        }
+    }
+
+    #[test]
     fn waiting_transfers_move_and_are_kept() {
         let transfers = Transfers::new(Exists::Ask);
         let item = |name: &str| NewItem {
@@ -820,8 +897,16 @@ mod tests {
         transfers.add("a", vec![item("1"), item("2")]);
         transfers.add("b", vec![item("3")]);
         assert_eq!(transfers.unfinished().len(), 3);
-        let taken = transfers.take_waiting("a");
-        assert_eq!(taken, vec![item("1"), item("2")]);
+        transfers.add_with("a", vec![item("4")], Some(Exists::Skip));
+        let destination = Transfers::new(Exists::Ask);
+        destination.add("a", vec![item("0")]);
+        transfers.move_waiting_to("a", &destination);
+        let queue = destination.queue();
+        assert_eq!(queue.items.len(), 4);
+        assert_ne!(queue.items[0].batch, queue.items[1].batch);
+        assert_eq!(queue.items[1].batch, queue.items[2].batch);
+        assert_ne!(queue.items[2].batch, queue.items[3].batch);
+        assert_eq!(queue.items[3].exists, Some(Exists::Skip));
         assert_eq!(transfers.unfinished(), vec![("b".to_owned(), item("3"))]);
     }
 

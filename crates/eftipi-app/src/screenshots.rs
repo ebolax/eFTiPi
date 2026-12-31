@@ -255,6 +255,79 @@ fn target_exists_asks() {
         fs::read(local.join("database.sql.gz")).unwrap().len(),
         2_500_000
     );
+    // A decision for the two matching files must not change the next copy.
+    fs::write(local.join("deploy.sh"), "local").unwrap();
+    harness.state_mut().remote_action(Action::Transfer(vec![
+        "deploy.sh".into(),
+        "database.sql.gz".into(),
+    ]));
+    wait(&mut harness, "two conflicts", |app| {
+        app.tab
+            .transfers
+            .queue()
+            .items
+            .iter()
+            .filter(|i| matches!(i.state, State::Asking(_)))
+            .count()
+            == 2
+    });
+    harness.run_steps(4);
+    harness.get_by_label("Skip").click();
+    harness.run_steps(2);
+    harness
+        .get_by_label("Do this for the other file too")
+        .click();
+    harness.run_steps(2);
+    harness.get_by_label("OK").click();
+    wait(&mut harness, "both skipped", |app| {
+        app.tab
+            .transfers
+            .queue()
+            .items
+            .iter()
+            .filter(|i| matches!(i.state, State::Skipped(_)))
+            .count()
+            == 2
+    });
+    assert_eq!(harness.state().settings.exists, Exists::Ask);
+    assert_eq!(harness.state().tab.transfers.queue().policy, Exists::Ask);
+    harness
+        .state_mut()
+        .remote_action(Action::Transfer(vec!["deploy.sh".into()]));
+    wait(&mut harness, "another conflict", |app| {
+        app.tab
+            .transfers
+            .queue()
+            .items
+            .iter()
+            .any(|i| matches!(i.state, State::Asking(_)))
+    });
+    harness.run_steps(4);
+    harness
+        .get_by_label("Apply to remaining conflicts in this transfer")
+        .click();
+    harness.run_steps(2);
+    assert!(harness.state().exists_all);
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(4);
+    assert!(!harness.state().exists_all);
+    assert!(harness.query_by_label("Cancel transfer").is_none());
+    assert_eq!(
+        harness
+            .state()
+            .tab
+            .transfers
+            .queue()
+            .items
+            .last()
+            .unwrap()
+            .state,
+        State::Cancelled
+    );
+    assert_eq!(
+        fs::read_to_string(local.join("deploy.sh")).unwrap(),
+        "local"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -503,6 +576,9 @@ fn site_manager_unlock_cancel_preserves_edits() {
     h.run_steps(3);
     type_host(&mut h, "draft.invalid");
     h.run_steps(8);
+    assert!(h.state().master.is_none());
+    h.key_press(egui::Key::Tab);
+    h.run_steps(8);
     h.get_by_label("Cancel").click();
     h.run_steps(8);
     assert!(h.state().master.is_none());
@@ -533,7 +609,43 @@ fn site_manager_unlock_cancel_preserves_edits() {
 }
 
 #[test]
+fn site_manager_saves_without_host_on_focus_change() {
+    let mut h = harness(true);
+    let temp = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        config_dir: temp.path().into(),
+        data_dir: temp.path().into(),
+    };
+    h.state_mut().paths = Some(paths.clone());
+    h.state_mut().open_site_manager(None);
+    h.run_steps(6);
+    h.get_by_label("New site").click();
+    h.run_steps(4);
+    let name = h.get_by_label("Name:").rect().right_center() + egui::vec2(200.0, 0.0);
+    h.hover_at(name);
+    h.drag_at(name);
+    h.drop_at(name);
+    h.run_steps(3);
+    h.event(egui::Event::Text(" draft".into()));
+    h.run_steps(10);
+    assert!(h.state().sites.is_empty());
+
+    type_host(&mut h, "later.invalid");
+    h.run_steps(10);
+    let sites = config::load_sites(&paths).unwrap().sites;
+    assert_eq!(sites[0].name, "New site draft");
+    assert!(sites[0].host.is_empty());
+    h.key_press(egui::Key::Tab);
+    h.run_steps(3);
+    assert_eq!(
+        config::load_sites(&paths).unwrap().sites[0].host,
+        "later.invalid"
+    );
+}
+
+#[test]
 fn site_manager_autosave_and_retry() {
+    let _guard = LOCK.lock().unwrap();
     let mut h = harness_with_step(true, 0.05);
     let temp = tempfile::tempdir().unwrap();
     let paths = Paths {
@@ -549,14 +661,17 @@ fn site_manager_autosave_and_retry() {
     h.run_steps(10);
     assert!(h.state().sites.is_empty());
     h.event(egui::Event::Text("a".into()));
-    h.run_steps(14);
+    h.run_steps(50);
     assert!(h.state().sites.is_empty());
-    h.run_steps(10);
+    assert!(!paths.config_dir.join("sites.toml").exists());
+    h.key_press(egui::Key::Tab);
+    h.run_steps(3);
     assert_eq!(
         config::load_sites(&paths).unwrap().sites[0].host,
         "one.invalida"
     );
-    assert!(h.query_by_label("✓ Saved").is_some());
+    assert!(h.query_by_label("Saved").is_some());
+    save(&mut h, "site-manager-saved");
 
     h.get_by_label("New site").click();
     h.run_steps(4);
@@ -590,9 +705,7 @@ fn site_manager_autosave_and_retry() {
     assert_eq!(config::load_sites(&paths).unwrap().sites.len(), 4);
 }
 
-#[test]
-fn site_manager_new_site_goes_first() {
-    use egui_kittest::kittest::NodeT;
+fn scrolled_site_manager() -> (Harness<'static, App>, egui::Pos2) {
     let mut h = harness(true);
     let sites: Vec<_> = (0..30)
         .map(|i| Site {
@@ -600,7 +713,7 @@ fn site_manager_new_site_goes_first() {
             ..Site::default()
         })
         .collect();
-    h.state_mut().sites = sites.clone();
+    h.state_mut().sites = sites;
     h.state_mut().open_site_manager(None);
     h.run_steps(5);
     let first = "Server 0\nno host";
@@ -617,6 +730,48 @@ fn site_manager_new_site_goes_first() {
         h.query_by_label(first)
             .is_none_or(|node| node.rect().center().y < start.y)
     );
+    (h, start)
+}
+
+#[test]
+fn site_manager_scroll_is_session_only() {
+    let (mut h, start) = scrolled_site_manager();
+    let row = "Server 20\nno host";
+    let scrolled_y = h.get_by_label(row).rect().center().y;
+    h.get_by_label("Close").click();
+    h.run_steps(5);
+    assert!(h.state().site_manager.is_none());
+    h.state_mut().open_site_manager(None);
+    h.run_steps(5);
+    assert_eq!(h.get_by_label(row).rect().center().y, scrolled_y);
+
+    h.key_press(egui::Key::Escape);
+    h.run_steps(5);
+    let mut saved = SavedMemory(None);
+    h.ctx.memory(|m| eframe::set_value(&mut saved, "egui", m));
+    let mut restarted = harness(true);
+    restarted.state_mut().sites = h.state().sites.clone();
+    restarted
+        .ctx
+        .memory_mut(|m| *m = eframe::get_value(&saved, "egui").unwrap());
+    theme::install(&restarted.ctx);
+    restarted.state_mut().open_site_manager(None);
+    restarted.run_steps(5);
+    assert_eq!(
+        restarted
+            .get_by_label("Server 0\nno host")
+            .rect()
+            .center()
+            .y,
+        start.y
+    );
+}
+
+#[test]
+fn site_manager_new_site_goes_first() {
+    use egui_kittest::kittest::NodeT;
+    let (mut h, start) = scrolled_site_manager();
+    let sites = h.state().sites.clone();
     h.get_by_label("New site").click();
     h.run_steps(4);
     assert_eq!(
@@ -629,6 +784,7 @@ fn site_manager_new_site_goes_first() {
     );
     assert_eq!(h.state().sites.len(), 30);
     type_host(&mut h, "new.example.com");
+    h.key_press(egui::Key::Tab);
     h.run_steps(6);
     assert!(h.state().site_manager.is_some());
     assert_eq!(h.state().sites[0].name, "New site");
@@ -955,6 +1111,60 @@ fn file_columns_remember_widths() {
 }
 
 #[test]
+fn panel_heights_survive_restart() {
+    let rect = |h: &Harness<'_, App>, id: &str| {
+        egui::PanelState::load(&h.ctx, egui::Id::new(id))
+            .unwrap()
+            .outer_rect
+    };
+    let heights = |h: &Harness<'_, App>| (rect(h, "log").height(), rect(h, "queue").height());
+    let mut h = harness(true);
+    h.run_steps(6);
+    assert_eq!(heights(&h), (120.0, 200.0));
+    let log = rect(&h, "log").center_bottom();
+    drag(&mut h, log, log + egui::vec2(0.0, 50.0));
+    // Avoid the intersection with the vertical file-pane divider.
+    let queue = rect(&h, "queue").center_top() + egui::vec2(150.0, 0.0);
+    drag(&mut h, queue, queue - egui::vec2(0.0, 80.0));
+    let resized = heights(&h);
+    assert_eq!(resized, (170.0, 280.0));
+
+    h.state_mut().settings.show_log = false;
+    h.run_steps(3);
+    let mut saved = SavedMemory(None);
+    eframe::App::save(h.state_mut(), &mut saved);
+    let mut restored = harness(true);
+    restored.run_steps(3);
+    restored.state_mut().settings = eframe::get_value(&saved, "settings").unwrap();
+    assert!(!restored.state().settings.show_log);
+    restored.run_steps(3);
+    assert_eq!(rect(&restored, "queue").height(), resized.1);
+    restored.state_mut().settings.show_log = true;
+    restored.run_steps(4);
+    assert_eq!(heights(&restored), resized);
+    restored.set_size(egui::vec2(1280.0, 480.0));
+    restored.run_steps(4);
+    restored.set_size(egui::vec2(1280.0, 800.0));
+    restored.run_steps(4);
+    assert_eq!(heights(&restored), resized);
+
+    // A large queue can be temporarily clipped during startup.
+    restored.set_size(egui::vec2(1920.0, 1000.0));
+    restored.run_steps(4);
+    let queue = rect(&restored, "queue").center_top() + egui::vec2(150.0, 0.0);
+    drag(&mut restored, queue, queue - egui::vec2(0.0, 310.0));
+    assert_eq!(heights(&restored), (170.0, 590.0));
+    eframe::App::save(restored.state_mut(), &mut saved);
+    let mut small = harness(true);
+    small.state_mut().settings = eframe::get_value(&saved, "settings").unwrap();
+    small.run_steps(5);
+    assert!(heights(&small).1 < 590.0);
+    small.set_size(egui::vec2(1920.0, 1000.0));
+    small.run_steps(5);
+    assert_eq!(heights(&small), (170.0, 590.0));
+}
+
+#[test]
 fn equalize_pane_widths() {
     let mut harness = harness_with_step(true, 1.0 / 60.0);
     let panel = |ctx: &egui::Context| {
@@ -1006,6 +1216,21 @@ fn equalize_pane_widths() {
     harness.get_by_label("Equalize pane widths").click();
     harness.run_steps(3);
     assert_eq!(panel(&harness.ctx).width(), 410.0);
+}
+
+#[test]
+fn transfer_menu_sets_default_conflict_policy() {
+    let mut h = harness(true);
+    assert!(h.query_by_label("If the file exists").is_none());
+    h.get_by_label("Transfer").click();
+    h.run_steps(3);
+    h.get_by_label("Skip").click();
+    h.run_steps(3);
+    assert_eq!(h.state().tab.transfers.queue().policy, Exists::Skip);
+    let mut saved = SavedMemory(None);
+    eframe::App::save(h.state_mut(), &mut saved);
+    let restored: Settings = eframe::get_value(&saved, "settings").unwrap();
+    assert_eq!(restored.exists, Exists::Skip);
 }
 
 #[test]
@@ -1089,6 +1314,59 @@ fn ftps_certificate_then_listing() {
         "# Notes\n"
     );
     save(&mut harness, "ftps");
+
+    fs::create_dir(served.join("public_html/assets")).unwrap();
+    fs::write(served.join("public_html/assets/main.css"), "body {}").unwrap();
+    let start = harness.state().log.len();
+    harness
+        .state_mut()
+        .delete(Side::Remote, &["public_html".into(), "notes.md".into()]);
+    wait(&mut harness, "recursive FTPS deletion", |app| {
+        app.tab.remote.row("public_html").is_none() && app.tab.remote.row("notes.md").is_none()
+    });
+    let lines = &harness.state().log[start..];
+    let deleted: Vec<_> = lines
+        .iter()
+        .filter(|line| line.kind == LogKind::Response && line.text.starts_with("Deleted "))
+        .map(|line| line.text.as_str())
+        .collect();
+    assert_eq!(
+        deleted,
+        ["Deleted /public_html/assets", "Deleted /public_html"]
+    );
+    assert!(!lines.iter().any(|line| {
+        ["main.css", "index.php", "notes.md"]
+            .iter()
+            .any(|name| line.text.contains(name))
+    }));
+    assert!(!served.join("public_html").exists());
+    assert!(!served.join("notes.md").exists());
+
+    // The listing still contains this directory, but the server no longer has it.
+    fs::remove_dir(served.join("logs")).unwrap();
+    harness
+        .state_mut()
+        .delete(Side::Remote, &["missing.txt".into(), "logs".into()]);
+    wait(&mut harness, "file and directory deletion errors", |app| {
+        ["/missing.txt", "/logs"].iter().all(|path| {
+            app.log[start..]
+                .iter()
+                .any(|line| line.kind == LogKind::Error && line.text.contains(path))
+        })
+    });
+    assert!(
+        !harness.state().log[start..]
+            .iter()
+            .any(|line| line.text == "Deleted /logs")
+    );
+    if out_dir().is_some() {
+        let divider = egui::PanelState::load(&harness.ctx, "log".into())
+            .unwrap()
+            .outer_rect
+            .center_bottom();
+        drag(&mut harness, divider, divider + egui::vec2(0.0, 110.0));
+        save(&mut harness, "ftps-deletion-log");
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 

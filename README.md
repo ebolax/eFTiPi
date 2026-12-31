@@ -87,8 +87,8 @@ password. Connecting or duplicating a site can prompt for Keychain access.
 - If you cancel a Keychain prompt, the saved password stays intact. You can
   retry the action when ready.
 
-Open **Help → About eFTiPi** to locate site settings, trusted certificates,
-known hosts and logs. eFTiPi keeps its own settings and keychain entries.
+The same folder contains `trusted_certificates`, `known_hosts` and `logs/`.
+eFTiPi keeps its own settings and keychain entries.
 It does not automatically migrate RustZilla profiles.
 
 ## Keyboard shortcuts

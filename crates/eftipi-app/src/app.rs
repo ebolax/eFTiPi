@@ -170,7 +170,6 @@ enum Dialog {
         remote: String,
     },
     Message(String),
-    About,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1168,13 +1167,6 @@ impl App {
                 }
             });
             menus.push(view.response);
-            let help = ui.menu_button("Help", |ui| {
-                if icons::menu_item(ui, Icon::Info, "About eFTiPi", true) {
-                    self.dialog = Some(Dialog::About);
-                    ui.close();
-                }
-            });
-            menus.push(help.response);
             switch_menus_on_hover(ctx, &menus);
         });
     }
@@ -2464,54 +2456,6 @@ impl App {
                     header(ui, Icon::Info, "eFTiPi", text.as_str());
                     buttons(ui, |ui| {
                         if ui.add(theme::primary_button("OK")).clicked() || enter {
-                            keep = false;
-                        }
-                    });
-                }
-                Dialog::About => {
-                    ui.vertical_centered(|ui| {
-                        ui.add(
-                            egui::Image::new(egui::ImageSource::Bytes {
-                                uri: "bytes://eftipi-app-icon.png".into(),
-                                bytes: egui::load::Bytes::Static(crate::APP_ICON),
-                            })
-                            .fit_to_exact_size(egui::vec2(88.0, 88.0)),
-                        );
-                        ui.add_space(4.0);
-                        ui.heading("eFTiPi");
-                        ui.weak(format!("Version {}", env!("CARGO_PKG_VERSION")));
-                        ui.add_space(6.0);
-                        ui.label("FTP, FTPS, SFTP, WebDAV and S3 client");
-                        ui.hyperlink_to(
-                            "Based on RustZilla by Remo Laubacher",
-                            "https://github.com/ortic/RustZilla",
-                        );
-                        ui.weak("MIT License");
-                        ui.label(
-                            "Logs in with passwords, key files, the SSH agent and FIDO \
-                             security keys such as YubiKeys.",
-                        );
-                    });
-                    if let Some(paths) = &self.paths {
-                        ui.add_space(8.0);
-                        theme::card(ui.style()).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            egui::Grid::new("about-paths").num_columns(2).show(ui, |ui| {
-                                for (label, path) in [
-                                    ("Sites", paths.config_dir.clone()),
-                                    ("Known hosts", paths.known_hosts()),
-                                    ("Certificates", paths.trusted_certs()),
-                                    ("Logs", paths.log_dir()),
-                                ] {
-                                    ui.weak(label);
-                                    ui.label(RichText::new(path.display().to_string()).small());
-                                    ui.end_row();
-                                }
-                            });
-                        });
-                    }
-                    buttons(ui, |ui| {
-                        if ui.add(theme::primary_button("Close")).clicked() || enter {
                             keep = false;
                         }
                     });

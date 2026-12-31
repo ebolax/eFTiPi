@@ -629,11 +629,12 @@ impl Pane {
                         if entry.symlink {
                             icons::paint_link_badge(ui, image.rect);
                         }
-                        let mut name = RichText::new(&entry.name);
+                        let name_text = format::truncate_middle(&entry.name, 60);
+                        let mut name = RichText::new(name_text);
                         if entry.name.starts_with('.') {
                             name = name.color(ui.visuals().weak_text_color());
                         }
-                        ui.add(egui::Label::new(name).selectable(false).truncate());
+                        ui.add(egui::Label::new(name).selectable(false));
                     });
                     row.col(|ui| {
                         tint(ui, mark);

@@ -103,6 +103,28 @@ pub fn duration(d: Duration) -> String {
     }
 }
 
+/// Truncate `text` in the middle with `...` when it exceeds `max_chars`.
+/// Keeps the beginning and end visible, e.g. `verylongname.txt` → `veryl...ame.txt`.
+pub fn truncate_middle(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    if max_chars < 3 {
+        return "...".to_owned();
+    }
+    let half = (max_chars - 3) / 2;
+    let start: String = text.chars().take(half).collect();
+    let end: String = text
+        .chars()
+        .rev()
+        .take(half)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    format!("{start}...{end}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,5 +144,18 @@ mod tests {
         assert_eq!(mode_string(0o2644), "rw-r-Sr--");
         assert_eq!(duration(Duration::from_secs(303)), "5:03");
         assert_eq!(duration(Duration::from_secs(3903)), "1:05:03");
+    }
+
+    #[test]
+    fn truncate_middle_test() {
+        assert_eq!(truncate_middle("short", 10), "short");
+        assert_eq!(truncate_middle("short", 5), "short");
+        assert_eq!(truncate_middle("short", 4), "...");
+        assert_eq!(truncate_middle("abcdefghij", 7), "ab...ij");
+        assert_eq!(truncate_middle("abcdefghij", 3), "...");
+        assert_eq!(
+            truncate_middle("a very long file name.txt", 15),
+            "a very...me.txt"
+        );
     }
 }

@@ -38,7 +38,7 @@ const ROW_PADDING: [i8; 6] = [-2, 0, 2, 4, 6, 8];
 const DEFAULT_ROW_PADDING: i8 = 2;
 
 // Keep the stored offsets compatible and the chosen row height independent of font size.
-fn file_row_height(padding: i8) -> f32 {
+fn panel_row_height(padding: i8) -> f32 {
     21.5 + f32::from(padding - DEFAULT_ROW_PADDING)
 }
 
@@ -1577,21 +1577,32 @@ impl App {
             .auto_shrink(false)
             .stick_to_bottom(true)
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
+                let height = panel_row_height(self.settings.row_padding);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.spacing_mut().interact_size.y = height;
+                if self.log.is_empty() {
+                    ui.weak("Messages about connections and transfers appear here.");
+                    return;
+                }
                 for line in &self.log {
                     let (icon, color) = log_style(ui, line.kind);
                     ui.horizontal(|ui| {
+                        // Wrapped messages can grow beyond the single-line height.
+                        ui.set_min_height(height);
                         ui.label(
                             RichText::new(&line.time)
                                 .monospace()
                                 .color(ui.visuals().weak_text_color()),
                         );
                         ui.add(icon.sized(ui, 14.0));
-                        ui.add(egui::Label::new(RichText::new(&line.text).color(color)).wrap());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format::truncate_middle(&line.text, 200))
+                                    .color(color),
+                            )
+                            .wrap(),
+                        );
                     });
-                }
-                if self.log.is_empty() {
-                    ui.weak("Messages about connections and transfers appear here.");
                 }
             });
     }
@@ -1643,16 +1654,11 @@ impl App {
             .collect();
         let failed: Vec<&(usize, Item)> = items
             .iter()
-            .filter(|(_, i)| {
-                matches!(
-                    i.state,
-                    State::Failed(_) | State::Cancelled | State::Skipped(_)
-                )
-            })
+            .filter(|(_, i)| matches!(i.state, State::Failed(_) | State::Cancelled))
             .collect();
         let done: Vec<&(usize, Item)> = items
             .iter()
-            .filter(|(_, i)| i.state == State::Done && !i.is_dir)
+            .filter(|(_, i)| !i.is_dir && matches!(i.state, State::Done | State::Skipped(_)))
             .collect();
         ui.horizontal(|ui| {
             ui.set_min_height(28.0);
@@ -1758,7 +1764,7 @@ impl App {
     }
 
     fn queue_table(&mut self, ui: &mut Ui, shown: &[&(usize, Item)]) {
-        let row_height = ui.text_style_height(&egui::TextStyle::Body) + 10.0;
+        let row_height = panel_row_height(self.settings.row_padding);
         let mut cancel = None;
         let mut retry = None;
         let mut remove = None;
@@ -1797,7 +1803,9 @@ impl App {
                     });
                 }
             })
-            .body(|body| {
+            .body(|mut body| {
+                // TableBuilder adds spacing on top of the requested row height.
+                body.ui_mut().spacing_mut().item_spacing.y = 0.0;
                 body.rows(row_height, shown.len(), |mut row| {
                     let (tab, item) = shown[row.index()];
                     let tab = *tab;
@@ -1815,7 +1823,10 @@ impl App {
                     };
                     row.col(|ui| {
                         ui.add(file_icon.sized(ui, 14.0));
-                        ui.label(item.local.display().to_string());
+                        ui.label(format::truncate_middle(
+                            &item.local.display().to_string(),
+                            80,
+                        ));
                     });
                     row.col(|ui| {
                         ui.add(file_icon.sized(ui, 14.0));
@@ -1823,7 +1834,7 @@ impl App {
                             RichText::new(format!("{}:", item.server))
                                 .color(ui.visuals().weak_text_color()),
                         );
-                        ui.label(&item.remote);
+                        ui.label(format::truncate_middle(&item.remote, 80));
                     });
                     row.col(|ui| {
                         if !item.is_dir {
@@ -1849,7 +1860,18 @@ impl App {
                         }
                         ui.label(RichText::new(text).color(color));
                     });
-                    row.response().context_menu(|ui| {
+                    let response = row.response();
+                    let mut menu = egui::Popup::context_menu(&response);
+                    // Selectable labels consume clicks within the row.
+                    if response.enabled()
+                        && response.ctx.input(|i| i.pointer.secondary_clicked())
+                        && response
+                            .ctx
+                            .rect_contains_pointer(response.layer_id, response.interact_rect)
+                    {
+                        menu = menu.open_memory(egui::SetOpenCommand::Bool(true));
+                    }
+                    menu.show(|ui| {
                         if icons::menu_item(ui, Icon::Stop, "Cancel", !item.state.finished()) {
                             cancel = Some((tab, item.id));
                             ui.close();
@@ -2992,11 +3014,11 @@ impl App {
                     theme::set_font_size(ctx, self.settings.font_size);
                 }
                 ui.separator();
-                let heading = ui.strong("File list row height");
+                let heading = ui.strong("Row height");
                 let label = |padding| {
                     label(
-                        file_row_height(padding),
-                        file_row_height(DEFAULT_ROW_PADDING),
+                        panel_row_height(padding),
+                        panel_row_height(DEFAULT_ROW_PADDING),
                     )
                 };
                 egui::ComboBox::from_id_salt("file-row-height")
@@ -3222,7 +3244,7 @@ impl eframe::App for App {
         let local_width = self.local_pane_width(ui);
         let pane_frame =
             egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::same(8));
-        let row_height = file_row_height(self.settings.row_padding);
+        let row_height = panel_row_height(self.settings.row_padding);
         let local = egui::Panel::left(LOCAL_PANEL)
             .resizable(false)
             .exact_size(local_width)

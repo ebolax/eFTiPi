@@ -219,6 +219,59 @@ fn connected_with_transfers() {
 }
 
 #[test]
+fn failed_transfer_context_menu_covers_row() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = harness(true);
+    let app = h.state_mut();
+    app.tab.transfers.add(
+        "test",
+        vec![NewItem {
+            direction: Direction::Upload,
+            local: "example.txt".into(),
+            remote: "/example.txt".into(),
+            is_dir: false,
+            size: 4,
+        }],
+    );
+    app.tab.transfers.queue().items[0].state = State::Failed("Permission denied".into());
+    app.queue_tab = QueueTab::Failed;
+    h.run_steps(4);
+
+    for label in [
+        "example.txt",
+        "/example.txt",
+        "4 bytes",
+        "Permission denied",
+    ] {
+        h.get_by_label(label).click_secondary();
+        h.run_steps(3);
+        assert!(h.query_by_label("Retry").is_some(), "{label}");
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+        assert!(h.query_by_label("Retry").is_none());
+    }
+
+    // Failed transfers have an empty progress cell.
+    let pos = egui::pos2(
+        h.get_by_label("Progress").rect().center().x,
+        h.get_by_label("example.txt").rect().center().y,
+    );
+    h.event(egui::Event::PointerMoved(pos));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    h.run_steps(3);
+    h.get_by_label("Remove").click();
+    h.run_steps(3);
+    assert!(h.state().tab.transfers.queue().items.is_empty());
+}
+
+#[test]
 fn target_exists_asks() {
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = scratch("exists");
@@ -302,6 +355,16 @@ fn target_exists_asks() {
             .count()
             == 2
     });
+    harness.run_steps(4);
+    harness.get_by_label("Failed transfers  0");
+    harness.get_by_label("Successful transfers  3").click();
+    harness.run_steps(4);
+    assert_eq!(
+        harness.get_all_by_label("Skipped: the file exists").count(),
+        2
+    );
+    harness.get_by_label("Queued files  0").click();
+    harness.run_steps(4);
     assert_eq!(harness.state().settings.exists, Exists::Ask);
     assert_eq!(harness.state().tab.transfers.queue().policy, Exists::Ask);
     assert!(harness.state().exists_all);
@@ -983,7 +1046,7 @@ fn settings_font_size_updates_all_panels() {
     for mode in [egui::Theme::Light, egui::Theme::Dark] {
         let style = h.ctx.style_of(mode);
         assert_eq!(egui::TextStyle::Body.resolve(&style).size, 15.0);
-        assert_eq!(egui::TextStyle::Monospace.resolve(&style).size, 14.0);
+        assert_eq!(egui::TextStyle::Monospace.resolve(&style).size, 15.0);
     }
     h.get_by_value("21.5 pt (default)").click();
     h.run_steps(4);
@@ -1001,7 +1064,7 @@ fn settings_font_size_updates_all_panels() {
 }
 
 #[test]
-fn settings_row_height_updates_both_panes() {
+fn settings_row_height_updates_all_panels() {
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut harness = harness(true);
     let dir = scratch("row-height");
@@ -1013,26 +1076,51 @@ fn settings_row_height_updates_both_panes() {
         .tab
         .remote
         .set_listing("/".into(), local::list(&served).unwrap());
+    let app = harness.state_mut();
+    app.log(LogKind::Status, "First message".into());
+    app.log(LogKind::Status, "Second message".into());
+    app.tab.transfers.add(
+        "test",
+        ["first.txt", "second.txt"]
+            .map(|name| NewItem {
+                direction: Direction::Upload,
+                local: name.into(),
+                remote: format!("/{name}"),
+                is_dir: false,
+                size: 100,
+            })
+            .into(),
+    );
     harness.run_steps(4);
-    let spacing = |h: &Harness<'_, App>, first: &str, second: &str| {
-        h.get_by_label(second).rect().center().y - h.get_by_label(first).rect().center().y
+    let check_rows = |h: &Harness<'_, App>, expected: f32| {
+        for (first, second) in [
+            ("First message", "Second message"),
+            ("photos", "site"),
+            ("logs", "public_html"),
+            ("first.txt", "second.txt"),
+        ] {
+            let pitch =
+                h.get_by_label(second).rect().center().y - h.get_by_label(first).rect().center().y;
+            assert!(
+                (pitch - expected).abs() < 1.0,
+                "{first}: {pitch} vs {expected}"
+            );
+        }
     };
-    let local_before = spacing(&harness, "photos", "site");
-    let remote_before = spacing(&harness, "logs", "public_html");
+    check_rows(&harness, 21.5);
     crate::native_menu::request_settings(&harness.ctx);
     harness.run_steps(4);
     harness.get_by_value("21.5 pt (default)").click();
     save(&mut harness, "row-height");
     assert!(harness.query_by_label("29.5 pt").is_none());
-    for (label, delta, image) in [
-        ("27.5 pt", 6.0, "row-max"),
-        ("19.5 pt", -2.0, "row-small"),
-        ("17.5 pt", -4.0, "row-min"),
+    for (label, expected, image) in [
+        ("27.5 pt", 27.5, "row-max"),
+        ("19.5 pt", 19.5, "row-small"),
+        ("17.5 pt", 17.5, "row-min"),
     ] {
         harness.get_by_label(label).click();
         save(&mut harness, image);
-        assert!((spacing(&harness, "photos", "site") - local_before - delta).abs() < 1.0);
-        assert!((spacing(&harness, "logs", "public_html") - remote_before - delta).abs() < 1.0);
+        check_rows(&harness, expected);
         if label != "17.5 pt" {
             harness.get_by_value(label).click();
             harness.run_steps(4);
@@ -1042,6 +1130,16 @@ fn settings_row_height_updates_both_panes() {
     eframe::App::save(harness.state_mut(), &mut saved);
     let restored: Settings = eframe::get_value(&saved, "settings").unwrap();
     assert_eq!(restored.row_padding, -2);
+
+    for size in [12.0, 15.0] {
+        harness.state_mut().settings.font_size = size;
+        theme::set_font_size(&harness.ctx, size);
+        for padding in ROW_PADDING {
+            harness.state_mut().settings.row_padding = padding;
+            harness.run_steps(4);
+            check_rows(&harness, panel_row_height(padding));
+        }
+    }
     fs::remove_dir_all(dir).unwrap();
 }
 

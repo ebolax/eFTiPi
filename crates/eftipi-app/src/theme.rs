@@ -99,7 +99,7 @@ pub fn set_font_size(ctx: &egui::Context, size: f32) {
                 (TextStyle::Body, FontId::proportional(size)),
                 (TextStyle::Button, FontId::proportional(size)),
                 (TextStyle::Heading, FontId::proportional(size + 4.5)),
-                (TextStyle::Monospace, FontId::monospace(size - 1.0)),
+                (TextStyle::Monospace, FontId::monospace(size)),
             ] {
                 style.text_styles.insert(text_style, font);
             }

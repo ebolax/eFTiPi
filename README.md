@@ -84,16 +84,37 @@ heading to sort, then click it again to reverse the order.
 - **View → Directory comparison** highlights differences between the panes.
   **View → Synchronized browsing** links folder navigation on both sides.
 - Edit a remote file locally and review the prompt to upload your changes.
-- The bottom panel lists queued, failed and successful transfers. Use
-  **Parallel** to change how many files transfer at once. Retry failed
-  transfers from **Transfer** and [set speed limits](#transfer-speed-limits)
-  in **Settings**.
+
+Long file names, transfer paths and log messages may appear shortened in
+the middle. The full file names and paths stay unchanged.
 
 Enable **View → Message log** to follow remote folder deletions.
 Each folder appears in green as **Deleted** with its path after the server
 confirms removal. Successful file deletions are silent. Failed file and
 folder operations appear in red with the path and error. WebDAV reports
 a collection as one item.
+
+### Manage transfers
+
+The bottom panel shows transfers from all server tabs. Use **Parallel** to
+transfer between 1 and 10 files at a time. Set separate [speed limits](#transfer-speed-limits)
+for downloads and uploads in Settings.
+
+| Tab | What it shows |
+| --- | --- |
+| **Queued files** | Files waiting to start, transferring or awaiting a decision. |
+| **Failed transfers** | Transfers that failed or were cancelled. |
+| **Successful transfers** | Completed files and files skipped by your conflict rules. |
+
+Right-click anywhere on a row, including file names, error messages and
+empty cells. Choose **Cancel** to stop a pending or active transfer,
+**Retry** to queue a failed or cancelled transfer again, or **Remove** to
+take an inactive entry off the list. Removing an entry leaves files on disk
+and on the server untouched.
+
+Use **Transfer → Cancel all transfers** to stop all pending and active transfers.
+**Transfer → Retry failed transfers** retries all failed and cancelled transfers. **Transfer → Clear finished transfers** clears completed,
+skipped, failed and cancelled entries across all tabs.
 
 ### Transfer speed limits
 
@@ -127,6 +148,10 @@ target is the existing file at the destination.
 | Rename | Keep the original and save the incoming copy under the first available numbered name, such as `report 1.txt`, then `report 2.txt`. |
 | Skip | Leave the target untouched and move on. |
 
+If you choose **Skip**, an overwrite condition is unmet or **Resume** finds
+an equal-sized file, the target stays unchanged. In **Successful transfers**,
+the **Status** column shows **Skipped** and the reason.
+
 Use **Resume** only for a partial copy of the same file. It checks the byte
 count without comparing file contents.
 
@@ -143,12 +168,16 @@ Choose **eFTiPi → Settings…** in the macOS menu bar or press `Cmd+,` to
 change the theme. Choose **Follow the system**, **Dark** or **Light**.
 Changes take effect immediately and persist across launches.
 
-Choose **Font size** to change text across all panels. The choices are 12,
-12.5, 13, **13.5** (default), 14, 14.5 and 15 pt. Message log timestamps and
-file permissions remain 1 pt smaller than the main text.
+**Font size** and **Row height** apply to the message log, both file lists
+and the transfer queue. You can adjust them independently.
 
-Choose **File list row height** to adjust both panes independently of font size.
-The choices are 17.5, 19.5, **21.5** (default), 23.5, 25.5 and 27.5 pt.
+| Setting | Default | Available sizes (pt) |
+| --- | --- | --- |
+| Font size | 13.5 pt | 12, 12.5, 13, 13.5, 14, 14.5, 15 |
+| Row height | 21.5 pt | 17.5, 19.5, 21.5, 23.5, 25.5, 27.5 |
+
+Timestamps and file permissions use the same font size as the other text.
+Long log messages can wrap onto additional lines.
 
 The local and remote panes start at equal widths. Drag the center divider to
 set a split that eFTiPi keeps as the window resizes. Double-click the center
@@ -160,7 +189,7 @@ divider to restore that pane’s default proportions. If the columns reach
 their minimum widths, scroll horizontally to see the rest.
 
 Drag the bottom edge of the message log or the top edge of the transfer
-queue to resize them. eFTiPi saves both heights separately in `ui.ron`.
+queue to resize them. eFTiPi remembers both heights between launches.
 Hiding the log keeps its preferred height.
 
 ## Saved sites and passwords
@@ -190,9 +219,8 @@ Keychain. Earlier Keychain entries remain untouched. Re-enter those
 passwords in Site Manager.
 
 Settings and data are in `~/Library/Application Support/org.ebolax.eftipi/`.
-The folder also contains `ui.ron` for layout preferences, `bookmarks.toml`,
-`queue.toml`, `trusted_certificates`, `known_hosts` and `logs/`. eFTiPi does
-not automatically migrate RustZilla profiles.
+Keep backups of this folder private. eFTiPi does not automatically import
+RustZilla profiles.
 
 ## Keyboard shortcuts
 
@@ -271,9 +299,7 @@ takes precedence over file-list shortcuts.
 ## Credits and license
 
 eFTiPi is an independent fork of [RustZilla](https://github.com/ortic/RustZilla)
-by Remo Laubacher. It started from [RustZilla 0.2.1, commit 7ba8272](https://github.com/ortic/RustZilla/tree/7ba827225bc034b5919f34f43aafb0de811a97d0).
-The original desktop interface, transfer engine, protocol implementations,
-artwork and tests come from that project.
+by Remo Laubacher.
 
 The original RustZilla code is copyright © 2026 Remo Laubacher.
 Changes are copyright © 2026 eFTiPi contributors.

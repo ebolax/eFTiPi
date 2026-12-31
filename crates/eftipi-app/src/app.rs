@@ -47,6 +47,7 @@ struct Settings {
     quick_port: String,
     theme: ThemePref,
     row_padding: i8,
+    local_pane_ratio: f32,
     /// Speed limits in KiB/s; 0 for none.
     limit_down: u64,
     limit_up: u64,
@@ -84,6 +85,7 @@ impl Default for Settings {
             quick_port: String::new(),
             theme: ThemePref::System,
             row_padding: DEFAULT_ROW_PADDING,
+            local_pane_ratio: 0.5,
             limit_down: 0,
             limit_up: 0,
             compare: false,
@@ -1146,8 +1148,7 @@ impl App {
                 ui.set_min_width(200.0);
                 ui.checkbox(&mut self.settings.show_log, "Message log");
                 if ui.button("Equalize pane widths").clicked() {
-                    // Let the panel use its half-width default again.
-                    ctx.data_mut(|data| data.remove::<egui::PanelState>(LOCAL_PANEL.into()));
+                    self.settings.local_pane_ratio = 0.5;
                     ui.close();
                 }
                 ui.separator();
@@ -2863,6 +2864,40 @@ impl App {
         }
     }
 
+    fn local_pane_width(&mut self, ui: &mut Ui) -> f32 {
+        let area = ui.available_rect_before_wrap();
+        let width = area.width();
+        const MIN_WIDTH: f32 = 260.0;
+        if width <= 2.0 * MIN_WIDTH {
+            return width * 0.5;
+        }
+        // Only a user gesture changes the saved split. A narrow window can
+        // temporarily constrain it without losing the preferred ratio.
+        let constrained = |ratio: f32| (width * ratio).clamp(MIN_WIDTH, width - MIN_WIDTH);
+        let x = area.left() + constrained(self.settings.local_pane_ratio);
+        let divider = egui::Rect::from_x_y_ranges(x..=x, area.y_range()).expand2(egui::vec2(
+            ui.style().interaction.resize_grab_radius_side,
+            0.0,
+        ));
+        let handle = ui
+            .interact(
+                divider,
+                ui.id().with("pane-divider"),
+                egui::Sense::click_and_drag(),
+            )
+            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+            .on_hover_text("Double-click to equalize pane widths");
+        if handle.double_clicked() {
+            self.settings.local_pane_ratio = 0.5;
+        } else if (handle.dragged() || handle.drag_stopped())
+            && let Some(pointer) = handle.interact_pointer_pos()
+        {
+            self.settings.local_pane_ratio =
+                (pointer.x - area.left()).clamp(MIN_WIDTH, width - MIN_WIDTH) / width;
+        }
+        constrained(self.settings.local_pane_ratio)
+    }
+
     fn settings_ui(&mut self, ctx: &egui::Context) {
         let id = egui::Id::new("settings-window");
         if crate::native_menu::settings_requested(ctx) {
@@ -3039,14 +3074,13 @@ impl eframe::App for App {
         self.update_marks();
         self.tab.local.focused = self.tab.focus == Side::Local;
         self.tab.remote.focused = self.tab.focus == Side::Remote;
-        let width = ui.available_width();
+        let local_width = self.local_pane_width(ui);
         let pane_frame =
             egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::same(8));
         let padding = f32::from(self.settings.row_padding);
         let local = egui::Panel::left(LOCAL_PANEL)
-            .resizable(true)
-            .default_size(width / 2.0)
-            .size_range(260.0..=(width - 260.0).max(260.0))
+            .resizable(false)
+            .exact_size(local_width)
             .frame(pane_frame)
             .show(ui, |ui| self.tab.local.ui(ui, "Local site", true, padding));
         let connected = self.tab.state == ConnState::Connected;

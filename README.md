@@ -62,13 +62,18 @@ Changes take effect immediately and persist across launches.
 In the same window, choose **File list row height** to adjust both panes.
 The six sizes range from 17.5 pt to 27.5 pt in 2 pt steps. The default is 21.5 pt.
 
-The local and remote panes start at equal widths. Drag the divider to resize
-them, or choose **View → Equalize pane widths** to restore a 50/50 split.
-If the columns no longer fit, scroll horizontally to see the rest.
+The local and remote panes start at equal widths. Drag the center divider to
+set a split that eFTiPi keeps as the window resizes. Double-click the center
+divider or choose **View → Equalize pane widths** to restore a 50/50 split.
+
+Columns scale with their pane. Drag a column divider to change the proportions.
+eFTiPi remembers them separately for each side. Double-click any column
+divider to restore that pane’s default proportions. If the columns reach
+their minimum widths, scroll horizontally to see the rest.
 
 In **Site Manager**, drag the divider to resize the site list or drag a window
 corner to resize the whole dialog. eFTiPi remembers both sizes and the main
-pane width in `ui.ron` across launches.
+pane split in `ui.ron` across launches.
 
 ## Saved sites and passwords
 

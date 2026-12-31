@@ -502,47 +502,38 @@ impl Pane {
         let visible = self.visible();
         let text_height = ui.text_style_height(&egui::TextStyle::Body);
         let remote = self.side == Side::Remote;
-        let mut table = TableBuilder::new(ui).id_salt(("pane", remote));
-        if let Some(position) = self.scroll_to.take() {
-            // Row 0 is "..".
-            table = table.scroll_to_row(position + 1, None);
-        }
-        let mut table = table
+        let columns = if remote {
+            REMOTE_COLUMNS
+        } else {
+            LOCAL_COLUMNS
+        };
+        let id = egui::Id::new(("file-column-ratios", remote));
+        let ratios = ui.data_mut(|data| data.get_persisted::<Vec<f32>>(id));
+        let gap = ui.spacing().item_spacing.x;
+        let available = ui.available_width() - gap * (columns.len() - 1) as f32;
+        let widths = column_widths(columns, ratios.as_deref(), available);
+        let origin = ui.cursor().min;
+        let mut table = TableBuilder::new(ui)
+            .id_salt(("pane", remote))
             .striped(true)
-            .resizable(true)
             .auto_shrink(false)
             .sense(Sense::click_and_drag())
-            .cell_layout(Layout::left_to_right(Align::Center))
-            .column(Column::initial(230.0).at_least(90.0).clip(true))
-            .column(Column::initial(80.0).at_least(40.0))
-            .column(Column::initial(100.0).at_least(40.0).clip(true))
-            .column(Column::initial(122.0).at_least(60.0).clip(true));
-        if remote {
-            table = table
-                .column(Column::initial(88.0).at_least(40.0))
-                .column(Column::remainder().at_least(40.0).clip(true));
-        } else {
-            table = table.column(Column::remainder().at_least(40.0).clip(true));
+            .cell_layout(Layout::left_to_right(Align::Center));
+        if let Some(position) = self.scroll_to.take() {
+            table = table.scroll_to_row(position + 1, None);
+        }
+        for &width in &widths {
+            table = table.column(Column::exact(width));
         }
         let mut sort_clicked = None;
-        let headers: &[(&str, SortBy)] = if remote {
-            &[
-                ("Name", SortBy::Name),
-                ("Size", SortBy::Size),
-                ("Type", SortBy::Type),
-                ("Modified", SortBy::Modified),
-                ("Permissions", SortBy::Permissions),
-                ("Owner/Group", SortBy::Owner),
-            ]
-        } else {
-            &[
-                ("Name", SortBy::Name),
-                ("Size", SortBy::Size),
-                ("Type", SortBy::Type),
-                ("Modified", SortBy::Modified),
-                ("Permissions", SortBy::Permissions),
-            ]
-        };
+        let headers = &[
+            ("Name", SortBy::Name),
+            ("Size", SortBy::Size),
+            ("Type", SortBy::Type),
+            ("Modified", SortBy::Modified),
+            ("Permissions", SortBy::Permissions),
+            ("Owner/Group", SortBy::Owner),
+        ][..columns.len()];
         let (sort, ascending) = (self.sort, self.ascending);
         let mut clicked: Option<(usize, egui::Modifiers)> = None;
         let mut double: Option<usize> = None;
@@ -557,6 +548,10 @@ impl Pane {
             .header(text_height + 10.0, |mut header| {
                 for (title, by) in headers {
                     header.col(|ui| {
+                        if *by == SortBy::Name {
+                            // Other headers start half a column gap after their divider.
+                            ui.add_space(ui.spacing().item_spacing.x * 0.5);
+                        }
                         let response = ui.add(
                             egui::Label::new(RichText::new(*title).strong())
                                 .sense(Sense::click())
@@ -703,6 +698,8 @@ impl Pane {
                     }
                 });
             });
+
+        column_dividers(ui, id, origin, columns, widths);
 
         if let Some(by) = sort_clicked {
             if self.sort == by {
@@ -923,9 +920,144 @@ fn natural(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
+// Default share and minimum usable width in points, in header order.
+const LOCAL_COLUMNS: &[(f32, f32)] = &[
+    (43.0, 112.0),
+    (14.0, 82.0),
+    (12.0, 58.0),
+    (16.0, 114.0),
+    (15.0, 82.0),
+];
+const REMOTE_COLUMNS: &[(f32, f32)] = &[
+    (38.0, 112.0),
+    (10.0, 82.0),
+    (11.0, 58.0),
+    (15.0, 114.0),
+    (11.0, 82.0),
+    (15.0, 94.0),
+];
+
+fn column_widths(columns: &[(f32, f32)], saved: Option<&[f32]>, mut space: f32) -> Vec<f32> {
+    let saved =
+        saved.filter(|r| r.len() == columns.len() && r.iter().all(|x| x.is_finite() && *x > 0.0));
+    let weight = |i: usize| saved.map_or(columns[i].0, |r| r[i]);
+    let mut widths = vec![0.0; columns.len()];
+    // Pin undersized columns, then redistribute the remaining space. When
+    // even the minima don't fit, the surrounding scroll area handles overflow.
+    loop {
+        let free = (0..columns.len()).filter(|&i| widths[i] == 0.0);
+        let total: f32 = free.clone().map(weight).sum();
+        if total == 0.0 {
+            break;
+        }
+        let scale = space / total;
+        if let Some(i) = free.clone().find(|&i| weight(i) * scale < columns[i].1) {
+            widths[i] = columns[i].1;
+            space -= widths[i];
+        } else {
+            for (i, width) in widths.iter_mut().enumerate() {
+                if *width == 0.0 {
+                    *width = weight(i) * scale;
+                }
+            }
+            break;
+        }
+    }
+    widths
+}
+
+// Shrink the nearest neighbor first, continuing past columns at their minimum.
+fn resize_columns(columns: &[(f32, f32)], widths: &mut [f32], divider: usize, delta: f32) {
+    let mut remaining = delta.abs();
+    let mut transfer = |from: usize, to: usize| {
+        let amount = remaining.min(widths[from] - columns[from].1);
+        widths[from] -= amount;
+        widths[to] += amount;
+        remaining -= amount;
+    };
+    if delta > 0.0 {
+        for i in divider + 1..columns.len() {
+            transfer(i, divider);
+        }
+    } else {
+        for i in (0..=divider).rev() {
+            transfer(i, divider + 1);
+        }
+    }
+}
+
+fn column_dividers(
+    ui: &mut Ui,
+    id: egui::Id,
+    origin: egui::Pos2,
+    columns: &[(f32, f32)],
+    widths: Vec<f32>,
+) {
+    let gap = ui.spacing().item_spacing.x;
+    let mut x = origin.x - gap * 0.5;
+    let bottom = ui.min_rect().bottom();
+    for i in 0..widths.len() - 1 {
+        x += widths[i] + gap;
+        let line = [egui::pos2(x, origin.y), egui::pos2(x, bottom)];
+        let hit = egui::Rect::from_two_pos(line[0], line[1]).expand2(egui::vec2(
+            ui.style().interaction.resize_grab_radius_side,
+            0.0,
+        ));
+        let response = ui
+            .interact(hit, id.with(i), Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::ResizeColumn);
+        let widgets = &ui.visuals().widgets;
+        let stroke = if response.dragged() {
+            widgets.active.bg_stroke
+        } else if response.hovered() {
+            widgets.hovered.bg_stroke
+        } else {
+            widgets.noninteractive.bg_stroke
+        };
+        ui.painter().line_segment(line, stroke);
+        if response.double_clicked() {
+            ui.data_mut(|data| data.remove::<Vec<f32>>(id));
+            ui.ctx().request_repaint();
+        } else if response.dragged()
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            let mut resized = widths.clone();
+            resize_columns(columns, &mut resized, i, pos.x - x);
+            if resized != widths {
+                let total: f32 = resized.iter().sum();
+                for width in &mut resized {
+                    *width /= total;
+                }
+                ui.data_mut(|data| data.insert_persisted(id, resized));
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn columns_fit_until_the_minimum_widths_require_scrolling() {
+        for columns in [LOCAL_COLUMNS, REMOTE_COLUMNS] {
+            let minimum: f32 = columns.iter().map(|c| c.1).sum();
+            for space in [240.0, minimum, minimum + 50.0, 940.0, 1800.0] {
+                let mut widths = column_widths(columns, None, space);
+                for delta in [0.0, 2000.0, -2000.0] {
+                    resize_columns(columns, &mut widths, 2, delta);
+                    assert!(
+                        widths
+                            .iter()
+                            .zip(columns)
+                            .all(|(width, column)| *width >= column.1)
+                    );
+                    assert!((widths.iter().sum::<f32>() - space.max(minimum)).abs() < 0.01);
+                }
+            }
+        }
+    }
 
     fn row(name: &str, is_dir: bool, size: u64) -> Row {
         Row {

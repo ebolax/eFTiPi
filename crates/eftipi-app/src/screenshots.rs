@@ -588,8 +588,102 @@ fn site_manager_remembers_sizes() {
 }
 
 #[test]
+fn file_columns_remember_widths() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let setup = || {
+        let mut h = harness_with_step(true, 1.0 / 60.0);
+        h.set_size(egui::vec2(1920.0, 800.0));
+        h.state_mut().tab.local.set_listing("/".into(), vec![]);
+        h.state_mut().tab.remote.set_listing("/".into(), vec![]);
+        h
+    };
+    let sizes = |h: &Harness<'_, App>| {
+        let mut labels = h.query_all_by_label("Size");
+        [labels.next().unwrap().rect(), labels.next().unwrap().rect()]
+    };
+    let mut h = setup();
+    save(&mut h, "file-columns");
+    for (label, expected) in [
+        ("Name", [13.5, 973.5]),
+        ("Size", [409.0, 1321.0]),
+        ("Type", [544.0, 1418.0]),
+        ("Modified", [660.0, 1525.0]),
+        ("Permissions", [813.0, 1668.0]),
+    ] {
+        let positions: Vec<_> = h
+            .query_all_by_label(label)
+            .map(|node| node.rect().left())
+            .collect();
+        assert_eq!(positions.len(), 2);
+        for (x, target) in positions.into_iter().zip(expected) {
+            assert!((x - target).abs() < 1.5, "{label}: {x} vs {target}");
+        }
+    }
+    assert!((h.get_by_label("Owner/Group").rect().left() - 1774.0).abs() < 1.5);
+    let initial = sizes(&h);
+    for (rect, delta) in initial.into_iter().zip([-45.0, 30.0]) {
+        let divider = rect.left_center() - egui::vec2(3.5, 0.0);
+        drag(&mut h, divider, divider + egui::vec2(delta, 0.0));
+    }
+    let resized = sizes(&h);
+    assert!((resized[0].left() - initial[0].left() + 45.0).abs() < 1.5);
+    assert!((resized[1].left() - initial[1].left() - 30.0).abs() < 1.5);
+
+    let mut saved = SavedMemory(None);
+    h.ctx.memory(|m| eframe::set_value(&mut saved, "egui", m));
+    drop(h);
+    let mut restored = setup();
+    restored
+        .ctx
+        .memory_mut(|m| *m = eframe::get_value(&saved, "egui").unwrap());
+    // App::new installs the theme after eframe restores memory.
+    theme::install(&restored.ctx);
+    restored.run_steps(4);
+    assert_eq!(sizes(&restored), resized);
+
+    // Changing the split scales both Name columns without saving new ratios.
+    let split = egui::PanelState::load(&restored.ctx, LOCAL_PANEL.into())
+        .unwrap()
+        .outer_rect
+        .right_center();
+    drag(&mut restored, split, split + egui::vec2(-80.0, 0.0));
+    let scaled = sizes(&restored);
+    let local_ratio = (resized[0].left() - 17.0) / 912.0;
+    let remote_ratio = (resized[1].left() - 977.0) / 905.0;
+    assert!((scaled[0].left() - resized[0].left() + 80.0 * local_ratio).abs() < 1.5);
+    assert!((scaled[1].left() - resized[1].left() + 80.0 * (1.0 - remote_ratio)).abs() < 1.5);
+    drag(&mut restored, split + egui::vec2(-80.0, 0.0), split);
+    assert_eq!(sizes(&restored), resized);
+
+    // Force the local columns down to their minima and scroll horizontally.
+    let narrow = egui::pos2(350.0, split.y);
+    drag(&mut restored, split, narrow);
+    let before_scroll = sizes(&restored);
+    restored.hover_at(before_scroll[0].center());
+    restored.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        phase: egui::TouchPhase::Move,
+        delta: egui::vec2(-80.0, 0.0),
+        modifiers: egui::Modifiers::NONE,
+    });
+    restored.run_steps(20);
+    assert!(sizes(&restored)[0].left() < before_scroll[0].left() - 40.0);
+    drag(&mut restored, narrow, split);
+    assert_eq!(sizes(&restored), resized);
+
+    let divider = resized[0].left_center() - egui::vec2(3.5, 0.0);
+    for _ in 0..2 {
+        restored.hover_at(divider);
+        restored.drag_at(divider);
+        restored.drop_at(divider);
+        restored.run_steps(4);
+    }
+    assert_eq!(sizes(&restored), [initial[0], resized[1]]);
+}
+
+#[test]
 fn equalize_pane_widths() {
-    let mut harness = harness(true);
+    let mut harness = harness_with_step(true, 1.0 / 60.0);
     let panel = |ctx: &egui::Context| {
         egui::PanelState::load(ctx, LOCAL_PANEL.into())
             .unwrap()
@@ -598,15 +692,42 @@ fn equalize_pane_widths() {
     harness.run_steps(3);
     assert_eq!(panel(&harness.ctx).width(), 640.0);
 
-    let divider = panel(&harness.ctx).right_center();
-    let target = divider - egui::vec2(100.0, 0.0);
-    drag(&mut harness, divider, target);
-    assert_eq!(panel(&harness.ctx).width(), 540.0);
+    harness.set_size(egui::vec2(1920.0, 965.0));
+    harness.run_steps(3);
+    assert_eq!(panel(&harness.ctx).width(), 960.0);
 
-    // A saved width takes precedence over the default until reset.
+    let divider = panel(&harness.ctx).right_center();
+    let target = divider - egui::vec2(384.0, 0.0);
+    drag(&mut harness, divider, target);
+    assert_eq!(panel(&harness.ctx).width(), 576.0);
+
+    // At 30%, the left pane hits its minimum, then recovers on enlargement.
     harness.set_size(egui::vec2(820.0, 800.0));
     harness.run_steps(3);
-    assert_eq!(panel(&harness.ctx).width(), 540.0);
+    assert_eq!(panel(&harness.ctx).width(), 260.0);
+    harness.set_size(egui::vec2(1280.0, 800.0));
+    harness.run_steps(3);
+    assert_eq!(panel(&harness.ctx).width(), 384.0);
+
+    let mut saved = SavedMemory(None);
+    eframe::App::save(harness.state_mut(), &mut saved);
+    let restored: Settings = eframe::get_value(&saved, "settings").unwrap();
+    assert_eq!(restored.local_pane_ratio, 0.3);
+
+    let divider = panel(&harness.ctx).right_center();
+    for _ in 0..2 {
+        harness.hover_at(divider);
+        harness.drag_at(divider);
+        harness.drop_at(divider);
+        harness.run_steps(4);
+    }
+    assert_eq!(panel(&harness.ctx).width(), 640.0);
+    harness.set_size(egui::vec2(820.0, 800.0));
+    harness.run_steps(3);
+    assert_eq!(panel(&harness.ctx).width(), 410.0);
+    let divider = panel(&harness.ctx).right_center();
+    drag(&mut harness, divider, divider + egui::vec2(80.0, 0.0));
+    assert_eq!(panel(&harness.ctx).width(), 490.0);
     harness.get_by_label("View").click();
     harness.run_steps(2);
     harness.get_by_label("Equalize pane widths").click();

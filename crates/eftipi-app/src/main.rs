@@ -67,6 +67,7 @@ fn run(
         renderer,
         viewport: egui::ViewportBuilder::default()
             .with_title("eFTiPi")
+            .with_title_shown(false)
             .with_app_id("eftipi")
             .with_inner_size([1280.0, 860.0])
             .with_min_inner_size([760.0, 480.0])

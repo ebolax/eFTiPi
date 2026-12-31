@@ -67,8 +67,8 @@ pub enum Action {
     Rename(String),
     Delete(Vec<String>),
     Permissions(Vec<String>),
-    /// Opens a file with the system's app for it; a remote one is
-    /// downloaded first and uploaded again when it's saved.
+    /// Opens local files with their associated app. Remote files are
+    /// downloaded for the configured editor and watched for changes.
     Edit(String),
 }
 

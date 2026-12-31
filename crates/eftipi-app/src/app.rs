@@ -48,6 +48,8 @@ fn panel_row_height(padding: i8) -> f32 {
 #[serde(default)]
 struct Settings {
     local_dir: String,
+    /// None uses macOS TextEdit for every remote View/Edit request.
+    remote_editor: Option<PathBuf>,
     exists: Exists,
     parallel: usize,
     show_log: bool,
@@ -89,6 +91,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             local_dir: String::new(),
+            remote_editor: None,
             exists: Exists::Ask,
             parallel: 2,
             show_log: true,
@@ -182,6 +185,10 @@ enum Dialog {
         name: String,
         for_site: bool,
     },
+    ReopenEdit {
+        remote: String,
+        download: bool,
+    },
     /// A file opened with View/Edit was saved: upload it?
     EditChanged {
         remote: String,
@@ -270,6 +277,7 @@ pub struct App {
     menus: Option<native_menu::Menus>,
     quick_password: String,
     log: Vec<LogLine>,
+    opening: Vec<(std::process::Child, String)>,
     /// The tab shown.
     tab: Tab,
     /// All tabs, in order; at `active` a stand-in while `tab` is out.
@@ -332,6 +340,7 @@ impl App {
             menus: native_menu::install(&cc.egui_ctx),
             quick_password: String::new(),
             log: Vec::new(),
+            opening: Vec::new(),
             dialog: None,
             site_manager: None,
             search: None,
@@ -863,9 +872,7 @@ impl App {
             }
             Action::Permissions(_) => {}
             Action::Edit(name) => {
-                if let Err(e) = edit::open_with_system(&dir.join(&name)) {
-                    self.log(LogKind::Error, format!("Opening {name}: {e}"));
-                }
+                self.open_file(&dir.join(&name), Side::Local);
             }
         }
     }
@@ -2436,6 +2443,24 @@ impl App {
                         }
                     });
                 }
+                Dialog::ReopenEdit { remote, download } => {
+                    header(ui, Icon::Edit, "File already being edited", remote);
+                    ui.radio_value(download, false, "Reopen local file");
+                    ui.radio_value(download, true, "Discard local copy and download again");
+                    ui.add_space(6.0);
+                    ui.weak("Downloading again opens a fresh copy from the server. Changes in the old editor window will no longer be tracked.");
+                    buttons(ui, |ui| {
+                        if ui.add(theme::primary_button("OK")).clicked() || enter {
+                            let remote = remote.clone();
+                            let download = *download;
+                            then = Some(Box::new(move |app| app.reopen_edit(&remote, download)));
+                            keep = false;
+                        }
+                        if ui.add(theme::secondary_button("Cancel")).clicked() {
+                            keep = false;
+                        }
+                    });
+                }
                 Dialog::EditChanged { remote } => {
                     header(
                         ui,
@@ -2482,6 +2507,10 @@ impl App {
             }
         });
         if modal.should_close() {
+            if keep && let Dialog::EditChanged { remote } = &dialog {
+                // Dismissing the upload prompt must not stop future save notifications.
+                self.edit_changed(remote, false, true);
+            }
             keep = false;
         }
         if keep {
@@ -3049,6 +3078,8 @@ impl App {
                     self.apply_limits();
                 }
                 ui.separator();
+                self.editor_settings(ui);
+                ui.separator();
                 self.security_settings(ui);
             });
         self.settings_open = open;
@@ -3170,6 +3201,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let typing = ctx.egui_wants_keyboard_input();
+        self.poll_open_files();
         self.poll_background(&ctx);
         self.poll_session(&ctx);
         self.poll_transfers();

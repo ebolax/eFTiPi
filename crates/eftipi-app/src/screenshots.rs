@@ -1764,6 +1764,47 @@ fn s3_buckets_and_upload() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn assert_opened(expected: &[&Path]) {
+    let command = edit::OPENED.lock().unwrap().pop().unwrap();
+    assert_eq!(command.get_program(), "/usr/bin/open");
+    assert_eq!(
+        command.get_args().map(Path::new).collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[test]
+fn settings_remote_editor() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let old = SavedMemory(Some("(parallel:4)".into()));
+    let settings: Settings = eframe::get_value(&old, "settings").unwrap();
+    assert_eq!(settings.parallel, 4);
+    assert!(settings.remote_editor.is_none());
+    let mut h = harness(true);
+    request(&h.ctx, MenuAction::Settings);
+    h.run_steps(5);
+    assert!(h.query_by_label("TextEdit (default)").is_some());
+    let page = Path::new("/tmp/test page.html");
+    h.state_mut().open_file(page, Side::Remote);
+    assert_opened(&[Path::new("-e"), page]);
+    let editor = Path::new("/Applications/My Editor.app");
+    h.state_mut().settings.remote_editor = Some(editor.into());
+    h.run_steps(3);
+    assert!(h.query_by_label("My Editor").is_some());
+    let mut saved = SavedMemory(None);
+    eframe::App::save(h.state_mut(), &mut saved);
+    let restored: Settings = eframe::get_value(&saved, "settings").unwrap();
+    assert_eq!(restored.remote_editor.as_deref(), Some(editor));
+    h.state_mut().open_file(page, Side::Remote);
+    assert_opened(&[Path::new("-a"), editor, page]);
+    h.state_mut().open_file(page, Side::Local);
+    assert_opened(&[page]);
+    h.get_by_label("Reset").click();
+    h.run_steps(3);
+    assert!(h.state().settings.remote_editor.is_none());
+    assert!(h.query_by_label("TextEdit (default)").is_some());
+}
+
 #[test]
 fn edit_a_remote_file_and_upload_it_again() {
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1778,14 +1819,64 @@ fn edit_a_remote_file_and_upload_it_again() {
         .state_mut()
         .remote_action(Action::Edit("deploy.sh".into()));
     wait(&mut harness, "the edited file opened", |_| {
-        edit::OPENED
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|p| p.ends_with("deploy.sh"))
+        edit::OPENED.lock().unwrap().iter().any(|command| {
+            command
+                .get_args()
+                .last()
+                .is_some_and(|p| Path::new(p).ends_with("deploy.sh"))
+        })
     });
     let copy = harness.state().tab.edits[0].local.clone();
     assert_eq!(fs::read_to_string(&copy).unwrap(), "#!/bin/sh\n");
+    assert_opened(&[Path::new("-e"), &copy]);
+    let editor = Path::new("/Applications/My Editor.app");
+    harness.state_mut().settings.remote_editor = Some(editor.into());
+    let reopen = |h: &mut Harness<'_, App>| {
+        h.state_mut()
+            .remote_action(Action::Edit("deploy.sh".into()));
+        h.run_steps(3);
+        assert!(h.query_by_label("File already being edited").is_some());
+        assert!(h.query_by_label("Reopen local file").is_some());
+        assert!(edit::OPENED.lock().unwrap().is_empty());
+    };
+    let download = |h: &mut Harness<'_, App>| {
+        reopen(h);
+        h.get_by_label("Discard local copy and download again")
+            .click();
+        h.run_steps(2);
+        h.get_by_label("OK").click();
+        h.run_steps(3);
+    };
+    fs::write(served.join("deploy.sh"), "server changes").unwrap();
+    reopen(&mut harness);
+    harness
+        .get_by_label("Discard local copy and download again")
+        .click();
+    harness.run_steps(2);
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(3);
+    assert!(harness.state().dialog.is_none());
+    assert!(edit::OPENED.lock().unwrap().is_empty());
+    reopen(&mut harness);
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(3);
+    assert!(harness.state().dialog.is_none());
+    reopen(&mut harness);
+    harness.get_by_label("OK").click();
+    harness.run_steps(3);
+    assert_opened(&[Path::new("-a"), editor, &copy]);
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "#!/bin/sh\n");
+    download(&mut harness);
+    wait(&mut harness, "the new server copy", |_| {
+        !edit::OPENED.lock().unwrap().is_empty()
+    });
+    assert!(!copy.exists());
+    let copy = harness.state().tab.edits[0].local.clone();
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "server changes");
+    assert_opened(&[Path::new("-a"), editor, &copy]);
+    assert_eq!(harness.state().tab.edits.len(), 1);
+    harness.run_steps(4);
+    assert!(harness.state().dialog.is_none());
     // Saved in the editor (a second later: whole-second times).
     std::thread::sleep(Duration::from_millis(1100));
     fs::write(&copy, "#!/bin/sh\necho changed\n").unwrap();
@@ -1797,6 +1888,68 @@ fn edit_a_remote_file_and_upload_it_again() {
     wait(&mut harness, "the upload", |_| {
         fs::read_to_string(served.join("deploy.sh")).unwrap() == "#!/bin/sh\necho changed\n"
     });
+
+    wait(&mut harness, "the upload to finish", |app| {
+        app.tab
+            .transfers
+            .queue()
+            .items
+            .last()
+            .is_some_and(|item| item.state == State::Done)
+    });
+    harness.run_steps(3);
+    fs::remove_file(served.join("deploy.sh")).unwrap();
+    download(&mut harness);
+    wait(&mut harness, "failed download", |app| {
+        app.tab
+            .transfers
+            .queue()
+            .items
+            .last()
+            .is_some_and(|item| matches!(item.state, State::Failed(_)))
+    });
+    harness.run_steps(4);
+    assert_eq!(harness.state().tab.edits[0].local, copy);
+    assert_eq!(
+        fs::read_to_string(&copy).unwrap(),
+        "#!/bin/sh\necho changed\n"
+    );
+    assert!(edit::OPENED.lock().unwrap().is_empty());
+    fs::write(served.join("deploy.sh"), "updated after upload").unwrap();
+    download(&mut harness);
+    wait(&mut harness, "refresh after upload", |_| {
+        !edit::OPENED.lock().unwrap().is_empty()
+    });
+    let copy = harness.state().tab.edits[0].local.clone();
+    assert_opened(&[Path::new("-a"), editor, &copy]);
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "updated after upload");
+    assert_eq!(harness.state().tab.edits.len(), 1);
+
+    // Saving the tracked file before the new download is applied wins the race.
+    harness.state_mut().reopen_edit("/deploy.sh", true);
+    fs::write(&copy, "concurrent local change").unwrap();
+    fs::File::open(&copy)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(5))
+        .unwrap();
+    wait(&mut harness, "the concurrent local edit", |app| {
+        matches!(app.dialog, Some(Dialog::EditChanged { .. }))
+    });
+    assert_eq!(harness.state().tab.edits[0].local, copy);
+    assert_eq!(
+        fs::read_to_string(&copy).unwrap(),
+        "concurrent local change"
+    );
+    assert!(edit::OPENED.lock().unwrap().is_empty());
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(3);
+    assert!(harness.state().dialog.is_none());
+    fs::write(&copy, "another edit").unwrap();
+    wait(&mut harness, "editing after dismissal", |app| {
+        matches!(app.dialog, Some(Dialog::EditChanged { .. }))
+    });
+    harness.get_by_label("Not now").click();
+    harness.run_steps(3);
 
     // A second tab connects to the same server; the first one stays.
     harness.state_mut().new_tab();

@@ -4,11 +4,24 @@
 
 eFTiPi is a file transfer client for Apple Silicon Macs running macOS 11 or
 later. Browse local and remote folders side by side, drag files between them
-and track transfers across multiple server tabs.
+and track transfers across multiple server tabs. Connect over SFTP, FTP,
+FTPS or WebDAV, or work with Amazon S3 and compatible storage.
+
+<a href="https://buymeacoffee.com/ebolax" target="_blank">
+  <img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" height="45">
+</a>
 
 [Connect](#connect-to-a-server) · [Site Manager](#site-manager) ·
-[Files and transfers](#work-with-files) · [Layout](#adjust-the-layout) ·
-[Passwords](#saved-sites-and-passwords) · [Keyboard shortcuts](#keyboard-shortcuts)
+[Files and transfers](#work-with-files) · [Remote editing](#edit-remote-files) ·
+[Layout](#adjust-the-layout) ·
+[Passwords](#saved-sites-and-passwords) · [Keyboard shortcuts](#keyboard-shortcuts) ·
+[Release notes](CHANGELOG.md)
+
+With eFTiPi active, look in the macOS menu bar for **File**, **Transfer**,
+**Bookmarks** and **View**. The window starts with the toolbar and Quickconnect.
+Press `Cmd+,` to open **Settings…**.
+
+[![ReadRichards Reader](screenshot1.png)](screenshot1.png)
 
 ## Connect to a server
 
@@ -69,8 +82,9 @@ any local folders after importing.
 - The selected row is highlighted. Each site shows its name in bold and
   its host in smaller type. Double-click a site to connect, or right-click
   it and choose **Connect** or **Delete**.
-- Use the copy button to duplicate the selected site. Deleting a site
-  requires confirmation and also removes its saved password.
+- Use the copy button beside **New site** to duplicate the selected site.
+  The copy button beside a password copies only that credential. Deleting
+  a site requires confirmation and removes its saved password.
 - Drag the divider to resize the list or a corner to resize the window.
   Both sizes persist across launches. The list remembers where you scrolled
   until you quit eFTiPi. It starts at the top on the next launch.
@@ -101,7 +115,9 @@ heading to sort, then click it again to reverse the order.
   its folder.
 - **View → Directory comparison** highlights differences between the panes.
   **View → Synchronized browsing** links folder navigation on both sides.
-- Edit a remote file locally and review the prompt to upload your changes.
+- Choose **Bookmarks → Add bookmark…** to save the current folders. For a
+  saved connection, you can limit the bookmark to that site. Choose its
+  name from **Bookmarks** to return to those folders.
 
 Long file names, transfer paths and log messages may appear shortened in
 the middle. The full file names and paths stay unchanged.
@@ -111,6 +127,37 @@ Each folder appears in green as **Deleted** with its path after the server
 confirms removal. Successful file deletions are silent. Failed file and
 folder operations appear in red with the path and error. WebDAV reports
 a collection as one item.
+
+### Edit remote files
+
+Right-click a file in the remote pane and choose **View/Edit**. eFTiPi
+downloads a temporary copy and opens it in TextEdit. To use another app,
+go to **eFTiPi → Settings… → Remote file editor** and click **Choose…**.
+Your choice applies to all remote file types across tabs and restarts.
+**Reset** restores TextEdit. Local files keep their macOS app associations.
+
+When you save the temporary copy, eFTiPi asks whether to replace the file
+on the server. **Upload** sends the changes and keeps watching for saves.
+**Not now** skips this upload and keeps watching. **Upload and stop editing**
+sends the changes and ends monitoring.
+
+**If someone else may have changed the file**, check the server version
+before uploading. eFTiPi does not automatically detect changes on the
+server. Choose **View/Edit** again in the same tab.
+
+| Choice | What happens |
+| --- | --- |
+| Reopen local file | Opens your existing temporary copy. This is the default. |
+| Discard local copy and download again | Opens a fresh copy from the server and watches that copy for saves. |
+| Cancel or `Esc` | Leaves the current copy and editor untouched. |
+
+After a successful download, close the old editor window without saving
+and continue in the new one. If the download fails or you save the local
+copy during the download, eFTiPi keeps the local copy.
+
+To finish without another upload, choose **File → Stop editing** and select
+the file. Save any changes you want to keep elsewhere first. eFTiPi removes
+the temporary copy when you stop editing.
 
 ### Manage transfers
 
@@ -223,10 +270,10 @@ passwords. Anyone with the app and the file can recover them.
 - Choose **eFTiPi → Settings… → Security → Enable master password** to use
   a personal passphrase. Keep it safe. Forgotten master passwords cannot be
   recovered.
-- The first connection asks for the master password. Saving changes, importing
-  sites or changing protection may require unlocking sooner. After a successful
-  unlock, all tabs share access until you quit. A site's **Ask for password**
-  login still asks for its own password.
+- When a master password is enabled, connecting, saving site changes,
+  importing or exporting sites, and viewing or copying a saved credential
+  can prompt you to unlock. All tabs share access until you quit. Sites set
+  to **Ask for password** still prompt for their own passwords.
 - Use **Change master password…** to replace the passphrase. Turning off
   protection re-encrypts the saved passwords with the built-in key.
 - In **Site Manager**, click the eye to show or hide a saved password, SSH
@@ -295,7 +342,9 @@ takes precedence over file-list shortcuts.
 | `Return` in a login or master password prompt | Submit the entered details. |
 | `Return` in a create-folder, rename, permissions or bookmark dialog | Apply the action when the input is valid. |
 | `Return` in a deletion confirmation | Confirm deletion of the selected files and folders. |
-| `Return` in the remote edit prompt | Upload the changed file. |
+| `Return` in **File already being edited** | Confirm the selected option. |
+| `Return` in **File changed** | Upload the changed file. |
+| `Esc` in **File changed** | Skip this upload and keep watching for saves. |
 | `Return` in a message dialog | Acknowledge the message. |
 | `Esc` in Settings | Close Settings. |
 | `Esc` in Site Manager | Dismiss an open menu or deletion prompt first. Otherwise save pending edits and close. |

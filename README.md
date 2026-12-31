@@ -55,6 +55,13 @@ Site Manager to configure an endpoint and credentials.
 
 ## Adjust the layout
 
+Choose **eFTiPi → Settings…** in the macOS menu bar or press `Cmd+,` to
+change the theme. Choose **Follow the system**, **Dark** or **Light**.
+Changes take effect immediately and persist across launches.
+
+In the same window, choose **File list row height** to adjust both panes.
+The six sizes range from 17.5 pt to 27.5 pt in 2 pt steps. The default is 21.5 pt.
+
 The local and remote panes start at equal widths. Drag the divider to resize
 them, or choose **View → Equalize pane widths** to restore a 50/50 split.
 If the columns no longer fit, scroll horizontally to see the rest.
@@ -88,6 +95,7 @@ It does not automatically migrate RustZilla profiles.
 
 | Action | Shortcut |
 | --- | --- |
+| Open Settings | `Cmd+,` |
 | Refresh both sides | `Cmd+R` or `F5` |
 | Find files | `Cmd+F` |
 | New tab | `Cmd+T` |

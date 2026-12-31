@@ -30,6 +30,10 @@ const LOCAL_PANEL: &str = "local";
 /// What a dialog's button does once the dialog is gone.
 type Then = Box<dyn FnOnce(&mut App)>;
 
+// Negative offsets reduce the gap between rows instead of clipping the text.
+const ROW_PADDING: [i8; 6] = [-2, 0, 2, 4, 6, 8];
+const DEFAULT_ROW_PADDING: i8 = 2;
+
 /// What's kept between runs (in eframe's storage).
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
@@ -42,6 +46,7 @@ struct Settings {
     quick_user: String,
     quick_port: String,
     theme: ThemePref,
+    row_padding: i8,
     /// Speed limits in KiB/s; 0 for none.
     limit_down: u64,
     limit_up: u64,
@@ -78,6 +83,7 @@ impl Default for Settings {
             quick_user: String::new(),
             quick_port: String::new(),
             theme: ThemePref::System,
+            row_padding: DEFAULT_ROW_PADDING,
             limit_down: 0,
             limit_up: 0,
             compare: false,
@@ -242,6 +248,7 @@ pub struct App {
     sites: Vec<Site>,
     bookmarks: Vec<config::Bookmark>,
     settings: Settings,
+    settings_open: bool,
     quick_password: String,
     log: Vec<LogLine>,
     /// The tab shown.
@@ -261,10 +268,13 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext, paths: Option<Paths>) -> Self {
-        let settings: Settings = cc
+        let mut settings: Settings = cc
             .storage
             .and_then(|s| eframe::get_value(s, "settings"))
             .unwrap_or_default();
+        if !ROW_PADDING.contains(&settings.row_padding) {
+            settings.row_padding = DEFAULT_ROW_PADDING;
+        }
         let mut problems = Vec::new();
         let sites = match &paths {
             Some(paths) => config::load_sites(paths).unwrap_or_else(|e| {
@@ -289,6 +299,7 @@ impl App {
             tabs: vec![Tab::new(settings.exists)],
             active: 0,
             settings,
+            settings_open: false,
             quick_password: String::new(),
             log: Vec::new(),
             dialog: None,
@@ -1139,20 +1150,6 @@ impl App {
                     // Let the panel use its half-width default again.
                     ctx.data_mut(|data| data.remove::<egui::PanelState>(LOCAL_PANEL.into()));
                     ui.close();
-                }
-                ui.separator();
-                ui.weak("Theme");
-                for (pref, label) in [
-                    (ThemePref::System, "Follow the system"),
-                    (ThemePref::Dark, "Dark"),
-                    (ThemePref::Light, "Light"),
-                ] {
-                    if ui
-                        .radio_value(&mut self.settings.theme, pref, label)
-                        .clicked()
-                    {
-                        ctx.set_theme(pref.egui());
-                    }
                 }
                 ui.separator();
                 if icons::menu_item(ui, Icon::Search, "Find files…   Cmd+F", true) {
@@ -2922,6 +2919,78 @@ impl App {
         }
     }
 
+    fn settings_ui(&mut self, ctx: &egui::Context) {
+        let id = egui::Id::new("settings-window");
+        if crate::native_menu::settings_requested(ctx) {
+            self.settings_open = true;
+            ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
+        }
+        if !self.settings_open {
+            return;
+        }
+        if self.dialog.is_none()
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                    || i.consume_key(egui::Modifiers::COMMAND, egui::Key::W)
+            })
+        {
+            self.settings_open = false;
+            return;
+        }
+
+        egui::Window::new("Settings")
+            .id(id)
+            .open(&mut self.settings_open)
+            .collapsible(false)
+            .resizable(false)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
+            .show(ctx, |ui| {
+                ui.set_min_width(260.0);
+                ui.strong("Theme");
+                ui.add_space(4.0);
+                for (pref, label) in [
+                    (ThemePref::System, "Follow the system"),
+                    (ThemePref::Dark, "Dark"),
+                    (ThemePref::Light, "Light"),
+                ] {
+                    if ui
+                        .radio_value(&mut self.settings.theme, pref, label)
+                        .changed()
+                    {
+                        ctx.set_theme(pref.egui());
+                    }
+                }
+                ui.separator();
+                let heading = ui.strong("File list row height");
+                let base =
+                    ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
+                let label = |padding: i8| {
+                    let height = base + f32::from(padding);
+                    if padding == DEFAULT_ROW_PADDING {
+                        format!("{height:.1} pt (default)")
+                    } else {
+                        format!("{height:.1} pt")
+                    }
+                };
+                egui::ComboBox::from_id_salt("file-row-height")
+                    .width(ui.available_width())
+                    .selected_text(label(self.settings.row_padding))
+                    .show_ui(ui, |ui| {
+                        for padding in ROW_PADDING {
+                            ui.selectable_value(
+                                &mut self.settings.row_padding,
+                                padding,
+                                label(padding),
+                            );
+                        }
+                    })
+                    .response
+                    .labelled_by(heading.id);
+            });
+    }
+
     fn site_manager_ui(&mut self, ctx: &egui::Context) {
         let Some(manager) = &mut self.site_manager else {
             return;
@@ -3029,17 +3098,20 @@ impl eframe::App for App {
         let width = ui.available_width();
         let pane_frame =
             egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::same(8));
+        let padding = f32::from(self.settings.row_padding);
         let local = egui::Panel::left(LOCAL_PANEL)
             .resizable(true)
             .default_size(width / 2.0)
             .size_range(260.0..=(width - 260.0).max(260.0))
             .frame(pane_frame)
-            .show(ui, |ui| self.tab.local.ui(ui, "Local site", true));
+            .show(ui, |ui| self.tab.local.ui(ui, "Local site", true, padding));
         let connected = self.tab.state == ConnState::Connected;
         // Framed as the local side, so both line up.
         let remote = egui::CentralPanel::default()
             .frame(pane_frame)
-            .show(ui, |ui| self.tab.remote.ui(ui, "Remote site", connected));
+            .show(ui, |ui| {
+                self.tab.remote.ui(ui, "Remote site", connected, padding)
+            });
         self.drag_feedback(&ctx, local.response.rect, remote.response.rect, connected);
         let pressed = ctx.input(|i| i.pointer.any_pressed());
         if pressed && local.response.contains_pointer() {
@@ -3056,8 +3128,11 @@ impl eframe::App for App {
             self.remote_action(action);
         }
 
-        self.tab_keys(&ctx);
-        self.keys(&ctx, typing);
+        self.settings_ui(&ctx);
+        if !self.settings_open {
+            self.tab_keys(&ctx);
+            self.keys(&ctx, typing);
+        }
         self.site_manager_ui(&ctx);
         self.search_ui(&ctx);
         self.touch_overlay(&ctx);

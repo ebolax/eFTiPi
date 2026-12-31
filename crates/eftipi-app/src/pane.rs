@@ -295,7 +295,7 @@ impl Pane {
     /// Draws the pane. `enabled` is false for the remote side while not
     /// connected; `empty` is then shown: a big icon, a message and maybe a
     /// button.
-    pub fn ui(&mut self, ui: &mut Ui, title: &str, enabled: bool) -> Vec<Action> {
+    pub fn ui(&mut self, ui: &mut Ui, title: &str, enabled: bool, row_padding: f32) -> Vec<Action> {
         let mut actions = Vec::new();
         let remote = self.side == Side::Remote;
         // Title and tools.
@@ -409,7 +409,7 @@ impl Pane {
             }
             egui::ScrollArea::horizontal()
                 .auto_shrink([false, false])
-                .show(ui, |ui| self.table(ui, enabled, &mut actions));
+                .show(ui, |ui| self.table(ui, enabled, row_padding, &mut actions));
         });
         let from_other_side = egui::DragAndDrop::payload::<DragPayload>(ui.ctx())
             .is_some_and(|p| p.side != self.side);
@@ -498,9 +498,9 @@ impl Pane {
             })
     }
 
-    fn table(&mut self, ui: &mut Ui, enabled: bool, actions: &mut Vec<Action>) {
+    fn table(&mut self, ui: &mut Ui, enabled: bool, row_padding: f32, actions: &mut Vec<Action>) {
         let visible = self.visible();
-        let row_height = ui.text_style_height(&egui::TextStyle::Body) + 8.0;
+        let text_height = ui.text_style_height(&egui::TextStyle::Body);
         let remote = self.side == Side::Remote;
         let mut table = TableBuilder::new(ui).id_salt(("pane", remote));
         if let Some(position) = self.scroll_to.take() {
@@ -554,7 +554,7 @@ impl Pane {
         let marks = &self.marks;
         let side = self.side;
         table
-            .header(row_height + 2.0, |mut header| {
+            .header(text_height + 10.0, |mut header| {
                 for (title, by) in headers {
                     header.col(|ui| {
                         let response = ui.add(
@@ -583,7 +583,11 @@ impl Pane {
                     });
                 }
             })
-            .body(|body| {
+            .body(|mut body| {
+                // Keep room for the 16 pt icons even at the tightest spacing.
+                let height = text_height + row_padding;
+                let row_height = height.max(text_height).max(16.0);
+                body.ui_mut().spacing_mut().item_spacing.y -= row_height - height;
                 // ".." first, as FileZilla shows it; its menu is the
                 // directory's.
                 body.rows(row_height, visible.len() + 1, |mut row| {

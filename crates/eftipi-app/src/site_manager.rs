@@ -139,6 +139,11 @@ impl SiteManager {
     }
 
     pub fn ui(&mut self, ctx: &egui::Context) -> Option<Outcome> {
+        if !egui::Popup::is_any_open(ctx)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            return Some(Outcome::Close);
+        }
         let mut outcome = None;
         let mut open = true;
         egui::Window::new("Site Manager")
@@ -155,7 +160,20 @@ impl SiteManager {
         outcome
     }
 
+    fn save_and_connect(&mut self, index: usize) -> Result<Outcome, String> {
+        let site = &self.sites[index];
+        let secret = self.secret(site)?;
+        self.save_secrets()?;
+        Ok(Outcome::SaveAndConnect(
+            self.sites.clone(),
+            Box::new(self.sites[index].clone()),
+            secret,
+        ))
+    }
+
     fn contents(&mut self, ui: &mut Ui) -> Option<Outcome> {
+        let mut connect = None;
+        let has_host = |site: &Site| !site.host.trim().is_empty();
         let mut outcome = None;
         egui::Panel::bottom("site-manager-buttons")
             .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 8)))
@@ -167,7 +185,7 @@ impl SiteManager {
                     let can_connect = self
                         .selected
                         .and_then(|i| self.sites.get(i))
-                        .is_some_and(|s| !s.host.trim().is_empty());
+                        .is_some_and(has_host);
                     if ui.add(theme::secondary_button("Cancel")).clicked() {
                         outcome = Some(Outcome::Close);
                     }
@@ -181,23 +199,7 @@ impl SiteManager {
                         .add_enabled(can_connect, theme::primary_button("Connect"))
                         .clicked()
                     {
-                        let site = self.sites[self.selected.expect("a site")].clone();
-                        let secret = match self.secret(&site) {
-                            Ok(secret) => secret,
-                            Err(e) => {
-                                self.error = Some(e);
-                                return;
-                            }
-                        };
-                        if let Err(e) = self.save_secrets() {
-                            self.error = Some(e);
-                            return;
-                        }
-                        outcome = Some(Outcome::SaveAndConnect(
-                            self.sites.clone(),
-                            Box::new(site),
-                            secret,
-                        ));
+                        connect = self.selected;
                     }
                 });
             });
@@ -297,12 +299,22 @@ impl SiteManager {
                                 &site.host
                             }
                         ));
+                        let selected = self.selected == Some(i);
                         let button = egui::Button::image_and_text(icon.sized(ui, 20.0), text)
-                            .selected(self.selected == Some(i))
-                            .frame_when_inactive(false)
+                            .selected(selected)
+                            .frame_when_inactive(selected)
                             .min_size(egui::vec2(ui.available_width(), 38.0));
-                        if ui.add(button).clicked() {
+                        let button = if selected {
+                            button.fill(ui.visuals().selection.bg_fill.gamma_multiply(0.55))
+                        } else {
+                            button
+                        };
+                        let response = ui.add(button);
+                        if response.clicked() {
                             self.selected = Some(i);
+                            if response.double_clicked() && has_host(site) {
+                                connect = Some(i);
+                            }
                         }
                     }
                     if self.sites.is_empty() {
@@ -317,6 +329,12 @@ impl SiteManager {
             };
             self.form(ui, index);
         });
+        if let Some(index) = connect {
+            match self.save_and_connect(index) {
+                Ok(result) => return Some(result),
+                Err(error) => self.error = Some(error),
+            }
+        }
         outcome
     }
 

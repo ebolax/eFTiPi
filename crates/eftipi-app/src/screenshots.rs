@@ -20,7 +20,12 @@ fn out_dir() -> Option<PathBuf> {
 static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn harness(dark: bool) -> Harness<'static, App> {
+    harness_with_step(dark, 0.25)
+}
+
+fn harness_with_step(dark: bool, seconds: f32) -> Harness<'static, App> {
     let builder = Harness::builder()
+        .with_step_dt(seconds)
         .with_size(egui::vec2(1280.0, 800.0))
         .with_pixels_per_point(1.5);
     let builder = if out_dir().is_some() {
@@ -373,6 +378,168 @@ fn drag(harness: &mut Harness<'_, App>, divider: egui::Pos2, target: egui::Pos2)
 }
 
 #[test]
+fn site_manager_double_click_connects_clicked_site() {
+    let _guard = LOCK.lock().unwrap();
+    for dark in [false, true] {
+        let mut harness = harness_with_step(dark, 1.0 / 60.0);
+        let target = Site {
+            name: "Backup".into(),
+            host: "backup.example.com".into(),
+            logon: Logon::AskPassword,
+            ..Site::default()
+        };
+        let id = target.id.clone();
+        harness.state_mut().sites = vec![Site::default(), target];
+        harness.state_mut().open_site_manager(None);
+        harness.run_steps(15);
+        save(
+            &mut harness,
+            if dark {
+                "selection-dark"
+            } else {
+                "selection-light"
+            },
+        );
+
+        for _ in 0..2 {
+            harness.get_by_label("New site\nno host").click();
+            harness.run_steps(4);
+        }
+        assert!(harness.state().site_manager.is_some());
+        harness.run_steps(35);
+
+        let row = "Backup\nbackup.example.com";
+        harness.get_by_label(row).click();
+        harness.run_steps(4);
+        assert!(harness.state().site_manager.is_some());
+        assert!(harness.state().tab.site.is_none());
+        harness.get_by_label(row).click();
+        harness.run_steps(4);
+        assert!(harness.state().site_manager.is_none());
+        assert_eq!(harness.state().tab.site.as_ref().unwrap().id, id);
+        assert!(matches!(
+            harness.state().dialog,
+            Some(Dialog::Secret { .. })
+        ));
+    }
+}
+
+#[test]
+fn site_manager_escape_discards_new_site() {
+    let mut harness = harness(true);
+    harness.state_mut().sites.clear();
+    harness.state_mut().open_site_manager(None);
+    harness.run_steps(5);
+    harness.get_by_label("New site").click();
+    harness.run_steps(3);
+    assert!(harness.query_by_label("Protocol:").is_some());
+
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(2);
+    assert!(harness.state().site_manager.is_none());
+    assert!(harness.state().sites.is_empty());
+}
+
+struct SavedMemory(Option<String>);
+impl eframe::Storage for SavedMemory {
+    fn get_string(&self, _: &str) -> Option<String> {
+        self.0.clone()
+    }
+    fn set_string(&mut self, _: &str, value: String) {
+        self.0 = Some(value);
+    }
+    fn remove_string(&mut self, _: &str) {
+        self.0 = None;
+    }
+    fn flush(&mut self) {}
+}
+
+#[test]
+fn settings_theme_from_application_menu() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut harness = harness(true);
+    harness.run_steps(3);
+    harness.get_by_label("View").click();
+    harness.run_steps(3);
+    assert!(harness.query_by_label("Equalize pane widths").is_some());
+    assert!(harness.query_by_label("Follow the system").is_none());
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(2);
+
+    crate::native_menu::request_settings(&harness.ctx);
+    save(&mut harness, "settings");
+    for (label, pref) in [
+        ("Light", ThemePref::Light),
+        ("Follow the system", ThemePref::System),
+        ("Dark", ThemePref::Dark),
+    ] {
+        harness.get_by_label(label).click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().settings.theme, pref);
+        assert_eq!(harness.ctx.options(|o| o.theme_preference), pref.egui());
+    }
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::W);
+    harness.run_steps(3);
+    assert!(!harness.state().settings_open);
+    let mut saved = SavedMemory(None);
+    eframe::App::save(harness.state_mut(), &mut saved);
+    let restored: Settings = eframe::get_value(&saved, "settings").unwrap();
+    assert_eq!(restored.theme, ThemePref::Dark);
+
+    crate::native_menu::request_settings(&harness.ctx);
+    harness.run_steps(3);
+    assert!(harness.state().settings_open);
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(3);
+    assert!(!harness.state().settings_open);
+}
+
+#[test]
+fn settings_row_height_updates_both_panes() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut harness = harness(true);
+    let dir = scratch("row-height");
+    let (local, served) = (dir.join("local"), dir.join("served"));
+    fill(&local, &served);
+    harness.state_mut().list_local(&local);
+    harness
+        .state_mut()
+        .tab
+        .remote
+        .set_listing("/".into(), local::list(&served).unwrap());
+    harness.run_steps(4);
+    let spacing = |h: &Harness<'_, App>, first: &str, second: &str| {
+        h.get_by_label(second).rect().center().y - h.get_by_label(first).rect().center().y
+    };
+    let local_before = spacing(&harness, "photos", "site");
+    let remote_before = spacing(&harness, "logs", "public_html");
+    crate::native_menu::request_settings(&harness.ctx);
+    harness.run_steps(4);
+    harness.get_by_value("21.5 pt (default)").click();
+    save(&mut harness, "row-height");
+    assert!(harness.query_by_label("29.5 pt").is_none());
+    for (label, delta, image) in [
+        ("27.5 pt", 6.0, "row-max"),
+        ("19.5 pt", -2.0, "row-small"),
+        ("17.5 pt", -4.0, "row-min"),
+    ] {
+        harness.get_by_label(label).click();
+        save(&mut harness, image);
+        assert!((spacing(&harness, "photos", "site") - local_before - delta).abs() < 1.0);
+        assert!((spacing(&harness, "logs", "public_html") - remote_before - delta).abs() < 1.0);
+        if label != "17.5 pt" {
+            harness.get_by_value(label).click();
+            harness.run_steps(4);
+        }
+    }
+    let mut saved = SavedMemory(None);
+    eframe::App::save(harness.state_mut(), &mut saved);
+    let restored: Settings = eframe::get_value(&saved, "settings").unwrap();
+    assert_eq!(restored.row_padding, -2);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn site_manager_remembers_sizes() {
     let mut harness = harness(true);
     harness.state_mut().sites = vec![Site {
@@ -405,19 +572,6 @@ fn site_manager_remembers_sizes() {
     harness.get_by_label("Cancel").click();
     harness.run_steps(3);
     assert!(harness.state().site_manager.is_none());
-    struct SavedMemory(Option<String>);
-    impl eframe::Storage for SavedMemory {
-        fn get_string(&self, _: &str) -> Option<String> {
-            self.0.clone()
-        }
-        fn set_string(&mut self, _: &str, value: String) {
-            self.0 = Some(value);
-        }
-        fn remove_string(&mut self, _: &str) {
-            self.0 = None;
-        }
-        fn flush(&mut self) {}
-    }
     let mut saved = SavedMemory(None);
     harness
         .ctx

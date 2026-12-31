@@ -10,6 +10,7 @@ mod format;
 mod icons;
 mod import;
 mod local;
+mod native_menu;
 mod pane;
 mod prompt;
 mod secrets;
@@ -80,6 +81,7 @@ fn run(
         options,
         Box::new(move |cc| {
             set_unbundled_icon();
+            native_menu::install(&cc.egui_ctx);
             started.store(true, Ordering::SeqCst);
             Ok(Box::new(app::App::new(cc, paths)))
         }),

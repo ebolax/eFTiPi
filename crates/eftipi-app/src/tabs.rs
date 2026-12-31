@@ -123,42 +123,45 @@ impl App {
                     })
                     .corner_radius(6)
                     .inner_margin(egui::Margin::symmetric(8, 3));
-                let response = frame
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let (rect, _) =
-                                ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                            ui.painter().circle_filled(rect.center(), 4.0, dot);
-                            let text = RichText::new(&title);
-                            ui.add(
-                                egui::Label::new(if selected { text.strong() } else { text })
-                                    .selectable(false)
-                                    .truncate(),
-                            );
-                            if ui
-                                .add(
-                                    egui::Button::image(
-                                        Icon::Close
-                                            .mono(ui.visuals().text_color())
-                                            .fit_to_exact_size(egui::vec2(10.0, 10.0)),
-                                    )
-                                    .frame_when_inactive(false)
-                                    .min_size(egui::vec2(16.0, 16.0)),
-                                )
-                                .on_hover_text("Close the tab (Cmd+W)")
-                                .clicked()
-                            {
-                                close = Some(index);
-                            }
-                        });
+                let tab = frame.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                        ui.painter().circle_filled(rect.center(), 4.0, dot);
+                        let text = RichText::new(&title);
+                        ui.add(
+                            egui::Label::new(if selected { text.strong() } else { text })
+                                .selectable(false)
+                                .truncate(),
+                        );
+                        ui.add(
+                            egui::Button::image(
+                                Icon::Close
+                                    .mono(ui.visuals().text_color())
+                                    .fit_to_exact_size(egui::vec2(10.0, 10.0)),
+                            )
+                            .frame_when_inactive(false)
+                            .min_size(egui::vec2(16.0, 16.0)),
+                        )
+                        .on_hover_text("Close the tab (Cmd+W)")
                     })
-                    .response
-                    .interact(egui::Sense::click())
+                    .inner
+                });
+                let button = tab.inner;
+                // Keep the tab's selection hit area clear of its close button.
+                let mut title_rect = tab.response.rect;
+                title_rect.set_right(button.rect.left());
+                let response = ui
+                    .interact(
+                        title_rect,
+                        ui.id().with(("tab-title", index)),
+                        egui::Sense::click(),
+                    )
                     .on_hover_text(tip);
                 if response.clicked() {
                     show = Some(index);
                 }
-                if response.middle_clicked() {
+                if button.clicked() || button.middle_clicked() || response.middle_clicked() {
                     close = Some(index);
                 }
             }

@@ -5,6 +5,9 @@
 use egui::style::{Selection, WidgetVisuals};
 use egui::{Color32, CornerRadius, Frame, Margin, Shadow, Stroke, Style, Theme, Vec2};
 
+pub const DEFAULT_FONT_SIZE: f32 = 13.5;
+pub const FONT_SIZES: [f32; 7] = [12.0, 12.5, 13.0, DEFAULT_FONT_SIZE, 14.0, 14.5, 15.0];
+
 pub const ACCENT: Color32 = Color32::from_rgb(0x3b, 0x82, 0xf6);
 pub const DANGER: Color32 = Color32::from_rgb(0xe5, 0x48, 0x4d);
 pub const SUCCESS: Color32 = Color32::from_rgb(0x36, 0xa8, 0x5f);
@@ -67,7 +70,7 @@ pub fn site_name_family() -> egui::FontFamily {
 }
 
 /// Installs the dark and the light style.
-pub fn install(ctx: &egui::Context) {
+pub fn install(ctx: &egui::Context, font_size: f32) {
     // RichText::strong only changes color. Use a real bold face for site names.
     let mut fonts = egui::FontDefinitions::default();
     let mut names = fonts.families[&egui::FontFamily::Proportional].clone();
@@ -84,19 +87,28 @@ pub fn install(ctx: &egui::Context) {
     for (theme, palette) in [(Theme::Dark, &DARK), (Theme::Light, &LIGHT)] {
         ctx.style_mut_of(theme, |style| apply(style, palette));
     }
+    set_font_size(ctx, font_size);
+}
+
+pub fn set_font_size(ctx: &egui::Context, size: f32) {
+    use egui::{FontId, TextStyle};
+    for theme in [Theme::Dark, Theme::Light] {
+        ctx.style_mut_of(theme, |style| {
+            for (text_style, font) in [
+                (TextStyle::Small, FontId::proportional(size - 3.5)),
+                (TextStyle::Body, FontId::proportional(size)),
+                (TextStyle::Button, FontId::proportional(size)),
+                (TextStyle::Heading, FontId::proportional(size + 4.5)),
+                (TextStyle::Monospace, FontId::monospace(size - 1.0)),
+            ] {
+                style.text_styles.insert(text_style, font);
+            }
+        });
+    }
+    ctx.request_repaint();
 }
 
 fn apply(style: &mut Style, p: &Palette) {
-    use egui::{FontId, TextStyle};
-    for (text_style, font) in [
-        (TextStyle::Small, FontId::proportional(10.0)),
-        (TextStyle::Body, FontId::proportional(13.5)),
-        (TextStyle::Button, FontId::proportional(13.5)),
-        (TextStyle::Heading, FontId::proportional(18.0)),
-        (TextStyle::Monospace, FontId::monospace(12.5)),
-    ] {
-        style.text_styles.insert(text_style, font);
-    }
     let radius = CornerRadius::same;
     let spacing = &mut style.spacing;
     spacing.item_spacing = Vec2::new(7.0, 4.0);

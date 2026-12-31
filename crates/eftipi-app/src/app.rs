@@ -37,6 +37,11 @@ type Then = Box<dyn FnOnce(&mut App)>;
 const ROW_PADDING: [i8; 6] = [-2, 0, 2, 4, 6, 8];
 const DEFAULT_ROW_PADDING: i8 = 2;
 
+// Keep the stored offsets compatible and the chosen row height independent of font size.
+fn file_row_height(padding: i8) -> f32 {
+    21.5 + f32::from(padding - DEFAULT_ROW_PADDING)
+}
+
 /// What's kept between runs (in eframe's storage).
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
@@ -51,6 +56,7 @@ struct Settings {
     quick_user: String,
     quick_port: String,
     theme: ThemePref,
+    font_size: f32,
     row_padding: i8,
     local_pane_ratio: f32,
     /// Speed limits in KiB/s; 0 for none.
@@ -91,6 +97,7 @@ impl Default for Settings {
             quick_user: String::new(),
             quick_port: String::new(),
             theme: ThemePref::System,
+            font_size: theme::DEFAULT_FONT_SIZE,
             row_padding: DEFAULT_ROW_PADDING,
             local_pane_ratio: 0.5,
             limit_down: 0,
@@ -283,6 +290,9 @@ impl App {
             .storage
             .and_then(|s| eframe::get_value(s, "settings"))
             .unwrap_or_default();
+        if !theme::FONT_SIZES.contains(&settings.font_size) {
+            settings.font_size = theme::DEFAULT_FONT_SIZE;
+        }
         if !ROW_PADDING.contains(&settings.row_padding) {
             settings.row_padding = DEFAULT_ROW_PADDING;
         }
@@ -327,7 +337,7 @@ impl App {
             exists_all: false,
         };
         icons::install(&cc.egui_ctx);
-        theme::install(&cc.egui_ctx);
+        theme::install(&cc.egui_ctx, app.settings.font_size);
         cc.egui_ctx.set_theme(app.settings.theme.egui());
         let start = Some(PathBuf::from(&app.settings.local_dir))
             .filter(|p| p.is_dir())
@@ -1094,12 +1104,6 @@ impl App {
                         self.stop_editing(&remote);
                     }
                 }
-                if !self.sites.is_empty() {
-                    ui.separator();
-                    if let Some(site) = self.sites_menu(ui) {
-                        self.connect_site(ctx, &site);
-                    }
-                }
                 ui.separator();
                 if icons::menu_item(ui, Icon::Quit, "Quit", true) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1138,28 +1142,6 @@ impl App {
                 if icons::menu_item(ui, Icon::Refresh, "Retry failed transfers", true) {
                     self.each_transfers(Transfers::retry_failed);
                     ui.close();
-                }
-                ui.separator();
-                ui.weak("Speed limits (0: none)");
-                let before = (self.settings.limit_down, self.settings.limit_up);
-                egui::Grid::new("limits").num_columns(3).show(ui, |ui| {
-                    for (icon, label, value) in [
-                        (Icon::Download, "Downloads", &mut self.settings.limit_down),
-                        (Icon::Upload, "Uploads", &mut self.settings.limit_up),
-                    ] {
-                        ui.add(icon.sized(ui, 14.0));
-                        ui.label(label);
-                        ui.add(
-                            egui::DragValue::new(value)
-                                .range(0..=1_000_000)
-                                .speed(10)
-                                .suffix(" KiB/s"),
-                        );
-                        ui.end_row();
-                    }
-                });
-                if before != (self.settings.limit_down, self.settings.limit_up) {
-                    self.apply_limits();
                 }
             });
             menus.push(transfer.response);
@@ -2894,7 +2876,7 @@ impl App {
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
                 text,
-                egui::FontId::proportional(15.0),
+                egui::FontId::proportional(self.settings.font_size + 1.5),
                 visuals.text_color(),
             );
         }
@@ -2965,6 +2947,9 @@ impl App {
             .default_pos(ctx.content_rect().center())
             .show(ctx, |ui| {
                 ui.set_min_width(260.0);
+                if ctx.content_rect().height() < 520.0 {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                }
                 ui.strong("Theme");
                 ui.add_space(4.0);
                 for (pref, label) in [
@@ -2980,16 +2965,39 @@ impl App {
                     }
                 }
                 ui.separator();
-                let heading = ui.strong("File list row height");
-                let base =
-                    ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
-                let label = |padding: i8| {
-                    let height = base + f32::from(padding);
-                    if padding == DEFAULT_ROW_PADDING {
-                        format!("{height:.1} pt (default)")
+                let label = |size: f32, default: f32| {
+                    if size == default {
+                        format!("{size} pt (default)")
                     } else {
-                        format!("{height:.1} pt")
+                        format!("{size} pt")
                     }
+                };
+                let heading = ui.strong("Font size");
+                let before = self.settings.font_size;
+                egui::ComboBox::from_id_salt("font-size")
+                    .width(ui.available_width())
+                    .selected_text(label(before, theme::DEFAULT_FONT_SIZE))
+                    .show_ui(ui, |ui| {
+                        for size in theme::FONT_SIZES {
+                            ui.selectable_value(
+                                &mut self.settings.font_size,
+                                size,
+                                label(size, theme::DEFAULT_FONT_SIZE),
+                            );
+                        }
+                    })
+                    .response
+                    .labelled_by(heading.id);
+                if before != self.settings.font_size {
+                    theme::set_font_size(ctx, self.settings.font_size);
+                }
+                ui.separator();
+                let heading = ui.strong("File list row height");
+                let label = |padding| {
+                    label(
+                        file_row_height(padding),
+                        file_row_height(DEFAULT_ROW_PADDING),
+                    )
                 };
                 egui::ComboBox::from_id_salt("file-row-height")
                     .width(ui.available_width())
@@ -3005,6 +3013,35 @@ impl App {
                     })
                     .response
                     .labelled_by(heading.id);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.strong("Speed limits");
+                    ui.weak("0 = unlimited");
+                });
+                let before = (self.settings.limit_down, self.settings.limit_up);
+                egui::Grid::new("limits")
+                    .num_columns(3)
+                    .min_col_width(14.0)
+                    .show(ui, |ui| {
+                        for (icon, label, value) in [
+                            (Icon::Download, "Downloads", &mut self.settings.limit_down),
+                            (Icon::Upload, "Uploads", &mut self.settings.limit_up),
+                        ] {
+                            ui.add(icon.sized(ui, 14.0));
+                            let label = ui.label(label);
+                            ui.add(
+                                egui::DragValue::new(value)
+                                    .range(0..=1_000_000)
+                                    .speed(10)
+                                    .suffix(" KiB/s"),
+                            )
+                            .labelled_by(label.id);
+                            ui.end_row();
+                        }
+                    });
+                if before != (self.settings.limit_down, self.settings.limit_up) {
+                    self.apply_limits();
+                }
                 ui.separator();
                 self.security_settings(ui);
             });
@@ -3185,18 +3222,20 @@ impl eframe::App for App {
         let local_width = self.local_pane_width(ui);
         let pane_frame =
             egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::same(8));
-        let padding = f32::from(self.settings.row_padding);
+        let row_height = file_row_height(self.settings.row_padding);
         let local = egui::Panel::left(LOCAL_PANEL)
             .resizable(false)
             .exact_size(local_width)
             .frame(pane_frame)
-            .show(ui, |ui| self.tab.local.ui(ui, "Local site", true, padding));
+            .show(ui, |ui| {
+                self.tab.local.ui(ui, "Local site", true, row_height)
+            });
         let connected = self.tab.state == ConnState::Connected;
         // Framed as the local side, so both line up.
         let remote = egui::CentralPanel::default()
             .frame(pane_frame)
             .show(ui, |ui| {
-                self.tab.remote.ui(ui, "Remote site", connected, padding)
+                self.tab.remote.ui(ui, "Remote site", connected, row_height)
             });
         self.drag_feedback(&ctx, local.response.rect, remote.response.rect, connected);
         let pressed = ctx.input(|i| i.pointer.any_pressed());

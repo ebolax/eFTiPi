@@ -300,7 +300,7 @@ impl Pane {
     /// Draws the pane. `enabled` is false for the remote side while not
     /// connected; `empty` is then shown: a big icon, a message and maybe a
     /// button.
-    pub fn ui(&mut self, ui: &mut Ui, title: &str, enabled: bool, row_padding: f32) -> Vec<Action> {
+    pub fn ui(&mut self, ui: &mut Ui, title: &str, enabled: bool, row_pitch: f32) -> Vec<Action> {
         let mut actions = Vec::new();
         let remote = self.side == Side::Remote;
         // Title and tools.
@@ -414,7 +414,7 @@ impl Pane {
             }
             egui::ScrollArea::horizontal()
                 .auto_shrink([false, false])
-                .show(ui, |ui| self.table(ui, enabled, row_padding, &mut actions));
+                .show(ui, |ui| self.table(ui, enabled, row_pitch, &mut actions));
         });
         let from_other_side = egui::DragAndDrop::payload::<DragPayload>(ui.ctx())
             .is_some_and(|p| p.side != self.side);
@@ -439,6 +439,7 @@ impl Pane {
     /// Instead of the rows: why there are none.
     fn empty_state(&self, ui: &mut Ui, message: &str, enabled: bool, actions: &mut Vec<Action>) {
         let remote = self.side == Side::Remote;
+        let size = egui::TextStyle::Body.resolve(ui.style()).size + 1.5;
         ui.vertical_centered(|ui| {
             ui.add_space((ui.available_height() / 2.0 - 70.0).max(8.0));
             let icon = if remote { Icon::Server } else { Icon::Computer };
@@ -451,10 +452,10 @@ impl Pane {
                 ui.horizontal(|ui| {
                     ui.add_space((ui.available_width() / 2.0 - 60.0).max(0.0));
                     ui.spinner();
-                    ui.label(RichText::new(message).size(15.0));
+                    ui.label(RichText::new(message).size(size));
                 });
             } else {
-                ui.label(RichText::new(message).size(15.0));
+                ui.label(RichText::new(message).size(size));
             }
             if remote && !enabled && !self.busy {
                 ui.add_space(4.0);
@@ -503,7 +504,7 @@ impl Pane {
             })
     }
 
-    fn table(&mut self, ui: &mut Ui, enabled: bool, row_padding: f32, actions: &mut Vec<Action>) {
+    fn table(&mut self, ui: &mut Ui, enabled: bool, row_pitch: f32, actions: &mut Vec<Action>) {
         let visible = self.visible();
         let text_height = ui.text_style_height(&egui::TextStyle::Body);
         let remote = self.side == Side::Remote;
@@ -588,9 +589,9 @@ impl Pane {
             })
             .body(|mut body| {
                 // Keep room for the 16 pt icons even at the tightest spacing.
-                let height = text_height + row_padding;
+                let height = row_pitch - body.ui_mut().spacing().item_spacing.y;
                 let row_height = height.max(text_height).max(16.0);
-                body.ui_mut().spacing_mut().item_spacing.y -= row_height - height;
+                body.ui_mut().spacing_mut().item_spacing.y = row_pitch - row_height;
                 // ".." first, as FileZilla shows it; its menu is the
                 // directory's.
                 body.rows(row_height, visible.len() + 1, |mut row| {

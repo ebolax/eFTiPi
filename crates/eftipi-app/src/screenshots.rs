@@ -779,7 +779,7 @@ fn site_manager_scroll_is_session_only() {
     restarted
         .ctx
         .memory_mut(|m| *m = eframe::get_value(&saved, "egui").unwrap());
-    theme::install(&restarted.ctx);
+    theme::install(&restarted.ctx, restarted.state().settings.font_size);
     restarted.state_mut().open_site_manager(None);
     restarted.run_steps(5);
     assert_eq!(
@@ -884,6 +884,120 @@ fn settings_theme_from_application_menu() {
     harness.key_press(egui::Key::Escape);
     harness.run_steps(3);
     assert!(!harness.state().settings_open);
+}
+
+#[test]
+fn settings_speed_limits() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = harness(true);
+    h.get_by_label("Transfer").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Retry failed transfers").is_some());
+    assert!(h.query_by_label("Downloads").is_none());
+    assert!(h.query_by_label("Uploads").is_none());
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    crate::native_menu::request_settings(&h.ctx);
+    h.run_steps(5);
+    assert!(h.query_by_label("Speed limits").is_some());
+    let set_limit = |h: &mut Harness<'_, App>, label: &str, value: &str| {
+        h.get_by_label(label).click();
+        h.run_steps(3);
+        h.event(egui::Event::Text(value.into()));
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(4);
+    };
+    set_limit(&mut h, "Downloads", "2048");
+    set_limit(&mut h, "Uploads", "512");
+    save(&mut h, "speed-limits");
+    let mut saved = SavedMemory(None);
+    eframe::App::save(h.state_mut(), &mut saved);
+    let restored: Settings = eframe::get_value(&saved, "settings").unwrap();
+    assert_eq!((restored.limit_down, restored.limit_up), (2048, 512));
+    set_limit(&mut h, "Downloads", "0");
+    set_limit(&mut h, "Uploads", "0");
+    assert_eq!(h.state().settings.limit_down, 0);
+    assert_eq!(h.state().settings.limit_up, 0);
+    h.set_size(egui::vec2(760.0, 480.0));
+    h.state_mut().settings.font_size = 15.0;
+    theme::set_font_size(&h.ctx, 15.0);
+    h.run_steps(5);
+    save(&mut h, "speed-limits-small");
+    assert!(h.get_by_label("Enable master password").rect().bottom() <= 480.0);
+}
+
+#[test]
+fn settings_font_size_updates_all_panels() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = harness(true);
+    let dir = tempfile::tempdir().unwrap();
+    let (local, served) = (dir.path().join("local"), dir.path().join("served"));
+    fill(&local, &served);
+    h.state_mut().list_local(&local);
+    h.state_mut()
+        .tab
+        .remote
+        .set_listing("/".into(), local::list(&served).unwrap());
+    h.state_mut().log(LogKind::Status, "Font size test".into());
+    h.run_steps(5);
+    let widths = |h: &Harness<'_, App>| {
+        [
+            "photos",
+            "public_html",
+            "Font size test",
+            "No transfers. Drag files between the sides, or double-click a file.",
+        ]
+        .map(|label| h.get_by_label(label).rect().width())
+    };
+    let normal = widths(&h);
+    crate::native_menu::request_settings(&h.ctx);
+    h.run_steps(5);
+    h.get_by_value("13.5 pt (default)").click();
+    save(&mut h, "font-options");
+    for label in [
+        "12 pt",
+        "12.5 pt",
+        "13 pt",
+        "13.5 pt (default)",
+        "14 pt",
+        "14.5 pt",
+        "15 pt",
+    ] {
+        assert!(h.query_by_label(label).is_some(), "{label}");
+    }
+    h.get_by_label("12 pt").click();
+    h.run_steps(6);
+    let small = widths(&h);
+    h.get_by_value("12 pt").click();
+    h.run_steps(4);
+    h.get_by_label("15 pt").click();
+    h.run_steps(6);
+    let large = widths(&h);
+    for i in 0..4 {
+        assert!(
+            small[i] < normal[i] && normal[i] < large[i],
+            "{small:?} {normal:?} {large:?}"
+        );
+    }
+    for mode in [egui::Theme::Light, egui::Theme::Dark] {
+        let style = h.ctx.style_of(mode);
+        assert_eq!(egui::TextStyle::Body.resolve(&style).size, 15.0);
+        assert_eq!(egui::TextStyle::Monospace.resolve(&style).size, 14.0);
+    }
+    h.get_by_value("21.5 pt (default)").click();
+    h.run_steps(4);
+    h.get_by_label("17.5 pt").click();
+    h.run_steps(4);
+    h.key_press(egui::Key::Escape);
+    save(&mut h, "font-large");
+    let spacing =
+        h.get_by_label("site").rect().center().y - h.get_by_label("photos").rect().center().y;
+    assert!((spacing - 17.5).abs() < 1.0, "{spacing}");
+    let mut saved = SavedMemory(None);
+    eframe::App::save(h.state_mut(), &mut saved);
+    let restored: Settings = eframe::get_value(&saved, "settings").unwrap();
+    assert_eq!(restored.font_size, 15.0);
 }
 
 #[test]
@@ -1091,7 +1205,7 @@ fn file_columns_remember_widths() {
         .ctx
         .memory_mut(|m| *m = eframe::get_value(&saved, "egui").unwrap());
     // App::new installs the theme after eframe restores memory.
-    theme::install(&restored.ctx);
+    theme::install(&restored.ctx, restored.state().settings.font_size);
     restored.run_steps(4);
     assert_eq!(sizes(&restored), resized);
 
@@ -1256,6 +1370,66 @@ fn transfer_menu_sets_default_conflict_policy() {
     eframe::App::save(h.state_mut(), &mut saved);
     let restored: Settings = eframe::get_value(&saved, "settings").unwrap();
     assert_eq!(restored.exists, Exists::Rename);
+}
+
+#[test]
+fn tab_close_button_targets_active_and_background_tabs() {
+    let mut h = harness(true);
+    for name in ["First", "Second", "Third"] {
+        if name != "First" {
+            h.state_mut().new_tab();
+        }
+        h.state_mut().tab.site = Some(Site {
+            name: name.into(),
+            ..Site::default()
+        });
+    }
+    h.run_steps(5);
+    let click = |h: &mut Harness<'_, App>, pos| {
+        h.hover_at(pos);
+        h.drag_at(pos);
+        h.drop_at(pos);
+        h.run_steps(4);
+    };
+    let close = |h: &mut Harness<'_, App>, name: &str| {
+        let pos = h.get_by_label(name).rect().right_center() + egui::vec2(16.0, 0.0);
+        click(h, pos);
+    };
+    close(&mut h, "Second");
+    assert_eq!(h.state().tabs.len(), 2);
+    assert_eq!(h.state().tab.title(), "Third");
+    let first = h.get_by_label("First").rect().center();
+    click(&mut h, first);
+    assert_eq!(h.state().tab.title(), "First");
+    close(&mut h, "First");
+    assert_eq!(h.state().tabs.len(), 1);
+    assert_eq!(h.state().tab.title(), "Third");
+    close(&mut h, "Third");
+    assert_eq!(h.state().tab.title(), "New tab");
+}
+
+#[test]
+fn saved_sites_are_on_the_toolbar_only() {
+    let mut h = harness(true);
+    h.state_mut().sites.push(Site {
+        name: "Test server".into(),
+        host: "test.invalid".into(),
+        ..Site::default()
+    });
+    h.run_steps(4);
+    h.get_by_label("File").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Site Manager…").is_some());
+    assert!(h.query_by_label("Test server").is_none());
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+
+    let arrow = h.get_by_label("Site Manager").rect().right_center() + egui::vec2(14.0, 0.0);
+    h.hover_at(arrow);
+    h.drag_at(arrow);
+    h.drop_at(arrow);
+    h.run_steps(4);
+    assert!(h.query_by_label("Test server").is_some());
 }
 
 #[test]

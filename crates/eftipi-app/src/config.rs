@@ -1,5 +1,5 @@
 //! Where eFTiPi keeps its files, and the sites of the Site Manager
-//! (`sites.toml`; passwords and passphrases go to the OS keychain).
+//! (`sites.toml`; passwords and passphrases are encrypted).
 
 use std::fs;
 use std::path::PathBuf;
@@ -140,7 +140,7 @@ pub fn save_queue(paths: &Paths, transfers: Vec<SavedTransfer>) -> Result<(), St
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Logon {
-    /// With a password kept in the keychain.
+    /// With a saved password.
     #[default]
     Normal,
     /// Asks for the password on each connect.
@@ -225,7 +225,7 @@ impl DavPreset {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Site {
-    /// Stable across renames: the keychain entry's name.
+    /// Stable identifier for the encrypted password map.
     pub id: String,
     pub name: String,
     pub protocol: Protocol,
@@ -281,33 +281,48 @@ pub fn new_id() -> String {
     format!("site-{nanos:x}")
 }
 
-#[derive(Default, Serialize, Deserialize)]
-struct SitesFile {
+#[derive(Default, Deserialize)]
+pub struct SitesFile {
     #[serde(default, rename = "site")]
-    sites: Vec<Site>,
+    pub sites: Vec<Site>,
+    pub security: Option<crate::secrets::Security>,
 }
 
-pub fn load_sites(paths: &Paths) -> Result<Vec<Site>, String> {
+pub fn load_sites(paths: &Paths) -> Result<SitesFile, String> {
     let file = paths.sites_file();
     let text = match fs::read_to_string(&file) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SitesFile::default()),
         Err(e) => return Err(format!("reading {}: {e}", file.display())),
     };
-    toml::from_str::<SitesFile>(&text)
-        .map(|f| f.sites)
-        .map_err(|e| format!("reading {}: {e}", file.display()))
+    toml::from_str(&text).map_err(|_| "Invalid sites.toml. Site changes are disabled.".into())
 }
 
-pub fn save_sites(paths: &Paths, sites: &[Site]) -> Result<(), String> {
-    let file = paths.sites_file();
-    let text = toml::to_string_pretty(&SitesFile {
-        sites: sites.to_vec(),
+pub fn save_sites(
+    paths: &Paths,
+    sites: &[Site],
+    security: &crate::secrets::Security,
+) -> Result<(), String> {
+    use std::io::Write;
+    #[derive(Serialize)]
+    struct Output<'a> {
+        security: &'a crate::secrets::Security,
+        site: &'a [Site],
+    }
+    let text = toml::to_string_pretty(&Output {
+        security,
+        site: sites,
     })
-    .map_err(|e| e.to_string())?;
-    fs::create_dir_all(&paths.config_dir)
-        .and_then(|()| fs::write(&file, text))
-        .map_err(|e| format!("saving {}: {e}", file.display()))
+    .map_err(|_| "Could not serialize sites.toml.")?;
+    let write = || -> std::io::Result<()> {
+        fs::create_dir_all(&paths.config_dir)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&paths.config_dir)?;
+        tmp.write_all(text.as_bytes())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(paths.sites_file())?;
+        Ok(())
+    };
+    write().map_err(|e| format!("Could not save sites.toml: {e}"))
 }
 
 #[cfg(test)]
@@ -332,7 +347,7 @@ mod tests {
             config_dir: dir.clone(),
             data_dir: dir.clone(),
         };
-        assert!(load_sites(&paths).unwrap().is_empty());
+        assert!(load_sites(&paths).unwrap().sites.is_empty());
         let sites = vec![
             Site {
                 name: "web".into(),
@@ -345,8 +360,10 @@ mod tests {
             },
             Site::default(),
         ];
-        save_sites(&paths, &sites).unwrap();
-        assert_eq!(load_sites(&paths).unwrap(), sites);
+        crate::secrets::Vault::new(None, None)
+            .save(Some(&paths), &sites, &Default::default(), None)
+            .unwrap();
+        assert_eq!(load_sites(&paths).unwrap().sites, sites);
 
         assert!(load_queue(&paths).unwrap().is_empty());
         let queue = vec![SavedTransfer {
@@ -385,7 +402,7 @@ mod tests {
             preset: DavPreset::OwnCloud,
             ..Site::default()
         };
-        let text = toml::to_string(&SitesFile { sites: vec![site] }).unwrap();
+        let text = toml::to_string(&site).unwrap();
         assert!(text.contains("preset = \"owncloud\""), "{text}");
         assert_eq!(
             DavPreset::Nextcloud.folder("alice").as_deref(),

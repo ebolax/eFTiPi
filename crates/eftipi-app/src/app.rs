@@ -19,8 +19,11 @@ use crate::icons::{self, Icon};
 use crate::local;
 use crate::pane::{Action, Pane, Row, Side};
 use crate::prompt::PromptDialog;
+use crate::secrets::Vault;
 use crate::session::{Command, Event, LogKind, Session};
 use crate::site_manager::{self, SiteManager};
+#[path = "master.rs"]
+mod master;
 use crate::theme;
 use crate::transfers::{Direction, Exists, Item, NewItem, State, Transfers};
 
@@ -247,6 +250,8 @@ pub struct App {
     ctx: egui::Context,
     paths: Option<Paths>,
     sites: Vec<Site>,
+    vault: Vault,
+    master: Option<master::Prompt>,
     bookmarks: Vec<config::Bookmark>,
     settings: Settings,
     settings_open: bool,
@@ -277,12 +282,16 @@ impl App {
             settings.row_padding = DEFAULT_ROW_PADDING;
         }
         let mut problems = Vec::new();
-        let sites = match &paths {
-            Some(paths) => config::load_sites(paths).unwrap_or_else(|e| {
-                problems.push(e);
-                Vec::new()
-            }),
-            None => Vec::new(),
+        let loaded = paths.as_ref().map(config::load_sites).transpose();
+        let (sites, vault) = match loaded {
+            Ok(file) => {
+                let file = file.unwrap_or_default();
+                (file.sites, Vault::new(file.security, None))
+            }
+            Err(error) => {
+                problems.push(error.clone());
+                (Vec::new(), Vault::new(None, Some(error)))
+            }
         };
         let bookmarks = match &paths {
             Some(paths) => config::load_bookmarks(paths).unwrap_or_else(|e| {
@@ -295,6 +304,8 @@ impl App {
             ctx: cc.egui_ctx.clone(),
             paths,
             sites,
+            vault,
+            master: None,
             bookmarks,
             tab: Tab::new(settings.exists),
             tabs: vec![Tab::new(settings.exists)],
@@ -449,6 +460,10 @@ impl App {
             self.dialog = Some(Dialog::Message("Enter the server to connect to.".into()));
             return;
         };
+        if self.vault.locked() {
+            self.ask_master(|app| app.quickconnect(&app.ctx.clone()));
+            return;
+        }
         // A tab with a connection keeps it: the new one gets a tab.
         if self.busy() {
             self.new_tab();
@@ -493,9 +508,14 @@ impl App {
         );
     }
 
-    fn connect_site(&mut self, ctx: &egui::Context, site: &Site, secret: Option<String>) {
-        let secret = match crate::secrets::resolve(site, secret) {
-            Ok(secret) => secret,
+    fn connect_site(&mut self, ctx: &egui::Context, site: &Site) {
+        if self.vault.locked() {
+            let site = site.clone();
+            self.ask_master(move |app| app.connect_site(&app.ctx.clone(), &site));
+            return;
+        }
+        let secret = match self.vault.read(&self.sites) {
+            Ok(mut passwords) => passwords.remove(&site.id).map(|s| s.to_string()),
             Err(error) => {
                 self.dialog = Some(Dialog::Message(error));
                 return;
@@ -1076,7 +1096,7 @@ impl App {
                 if !self.sites.is_empty() {
                     ui.separator();
                     if let Some(site) = self.sites_menu(ui) {
-                        self.connect_site(ctx, &site, None);
+                        self.connect_site(ctx, &site);
                     }
                 }
                 ui.separator();
@@ -1210,6 +1230,10 @@ impl App {
     /// Adds the sites of FileZilla (`ssh` false) or of `~/.ssh/config`;
     /// `pick` asks for the file.
     fn import_sites(&mut self, ssh: bool, pick: bool) {
+        if self.vault.locked() {
+            self.ask_master(move |app| app.import_sites(ssh, pick));
+            return;
+        }
         let file = if pick {
             let mut dialog = rfd::FileDialog::new().set_title(if ssh {
                 "OpenSSH client configuration"
@@ -1249,24 +1273,38 @@ impl App {
                 return;
             }
         };
+        let mut passwords = match self.vault.read(&self.sites) {
+            Ok(passwords) => passwords,
+            Err(error) => {
+                self.dialog = Some(Dialog::Message(error));
+                return;
+            }
+        };
+        let mut sites = self.sites.clone();
         let (mut added, mut there) = (0, 0);
         for imported in found.sites {
-            if crate::import::known(&self.sites, &imported.site) {
+            if crate::import::known(&sites, &imported.site) {
                 there += 1;
                 continue;
             }
-            if let Some(password) = &imported.password
-                && let Err(e) = crate::secrets::store(&imported.site.id, password)
-            {
-                self.log(LogKind::Error, format!("{}: {e}", imported.site.name));
+            if let Some(password) = imported.password {
+                passwords.insert(imported.site.id.clone(), zeroize::Zeroizing::new(password));
             }
-            self.sites.push(imported.site);
+            sites.push(imported.site);
             added += 1;
         }
-        if let Some(paths) = &self.paths
-            && let Err(e) = config::save_sites(paths, &self.sites)
-        {
-            self.log(LogKind::Error, e);
+        if added > 0 {
+            if let Err(error) = self
+                .vault
+                .save(self.paths.as_ref(), &sites, &passwords, None)
+            {
+                self.dialog = Some(Dialog::Message(error));
+                return;
+            }
+            if let Some(manager) = &mut self.site_manager {
+                manager.add_imports(&sites[self.sites.len()..]);
+            }
+            self.sites = sites;
         }
         let mut text = format!("Imported {added} sites from {}.", file.display());
         if there > 0 {
@@ -1385,7 +1423,8 @@ impl App {
     }
 
     fn open_site_manager(&mut self, select: Option<&str>) {
-        self.site_manager = Some(SiteManager::new(self.sites.clone(), select));
+        self.site_manager
+            .get_or_insert_with(|| SiteManager::new(self.sites.clone(), select));
     }
 
     /// The toolbar, then the Quickconnect bar.
@@ -1411,7 +1450,7 @@ impl App {
                 .on_hover_text("Connect to a saved site");
             });
             if let Some(site) = chosen {
-                self.connect_site(ctx, &site, None);
+                self.connect_site(ctx, &site);
             }
             ui.separator();
             let connected = self.tab.state == ConnState::Connected;
@@ -2908,6 +2947,7 @@ impl App {
             return;
         }
         if self.dialog.is_none()
+            && self.master.is_none()
             && !egui::Popup::is_any_open(ctx)
             && ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
@@ -2918,9 +2958,10 @@ impl App {
             return;
         }
 
+        let mut open = true;
         egui::Window::new("Settings")
             .id(id)
-            .open(&mut self.settings_open)
+            .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .pivot(egui::Align2::CENTER_CENTER)
@@ -2967,35 +3008,84 @@ impl App {
                     })
                     .response
                     .labelled_by(heading.id);
+                ui.separator();
+                self.security_settings(ui);
             });
+        self.settings_open = open;
     }
 
     fn site_manager_ui(&mut self, ctx: &egui::Context) {
+        use site_manager::Outcome;
         let Some(manager) = &mut self.site_manager else {
             return;
         };
-        let Some(outcome) = manager.ui(ctx) else {
+        if self.master.is_some() {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            return;
+        }
+        let Some(action) = manager.ui(ctx) else {
             return;
         };
-        let save = |app: &mut Self, sites: Vec<Site>| {
-            app.sites = sites;
-            if let Some(paths) = &app.paths
-                && let Err(e) = config::save_sites(paths, &app.sites)
-            {
-                app.log(LogKind::Error, e);
+        let changed = !manager.unchanged(&self.sites);
+        if self.vault.locked() && (changed || matches!(action, Outcome::Connect(_))) {
+            if changed {
+                manager.error = Some("Unlock to save your changes.".into());
             }
+            self.ask_master(move |app| {
+                app.save_manager(action);
+                if action == Outcome::Quit && app.site_manager.is_none() {
+                    app.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+        } else {
+            self.save_manager(action);
+        }
+        if action == Outcome::Quit && self.site_manager.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+    }
+
+    fn save_manager(&mut self, action: site_manager::Outcome) {
+        use site_manager::Outcome;
+        let Some(manager) = &mut self.site_manager else {
+            return;
         };
-        match outcome {
-            site_manager::Outcome::Save(sites) => {
-                save(self, sites);
-                self.site_manager = None;
+        if !manager.unchanged(&self.sites) {
+            let sites: Vec<_> = manager.ready_sites().cloned().collect();
+            let result = self.vault.read(&self.sites).and_then(|saved| {
+                self.vault.save(
+                    self.paths.as_ref(),
+                    &sites,
+                    &manager.passwords(&saved),
+                    None,
+                )
+            });
+            if let Err(error) = result {
+                manager.error = Some(error);
+                self.ctx.request_repaint();
+                return;
             }
-            site_manager::Outcome::SaveAndConnect(sites, site, secret) => {
-                save(self, sites);
-                self.site_manager = None;
-                self.connect_site(ctx, &site, secret);
-            }
-            site_manager::Outcome::Close => self.site_manager = None,
+            manager.committed(&sites);
+            self.sites = sites;
+        }
+        manager.error = None;
+        self.ctx.request_repaint();
+        if action == Outcome::Save {
+            return;
+        }
+        if let Some(index) = manager.incomplete() {
+            manager.select_draft(index);
+            return;
+        }
+        let site = match action {
+            Outcome::Connect(index) => Some(manager.sites[index].clone()),
+            _ => None,
+        };
+        self.site_manager = None;
+        if let Some(site) = site {
+            self.connect_site(&self.ctx.clone(), &site);
         }
     }
 }
@@ -3107,14 +3197,18 @@ impl eframe::App for App {
         }
 
         self.settings_ui(&ctx);
-        if !self.settings_open {
+        if !self.settings_open && self.master.is_none() {
             self.tab_keys(&ctx);
             self.keys(&ctx, typing);
         }
         self.site_manager_ui(&ctx);
         self.search_ui(&ctx);
         self.touch_overlay(&ctx);
-        self.dialogs(&ctx);
+        if self.master.is_some() {
+            self.master_ui(&ctx);
+        } else {
+            self.dialogs(&ctx);
+        }
         if let Some(prompt) = &mut self.tab.prompt
             && !prompt.show(&ctx)
         {

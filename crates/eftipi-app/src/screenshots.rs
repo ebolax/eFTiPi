@@ -325,7 +325,7 @@ fn security_key_prompts() {
     ];
     harness.state_mut().open_site_manager(Some(&id));
     save(&mut harness, "site-manager");
-    harness.get_by_label("Cancel").click();
+    harness.get_by_label("Close").click();
     harness.step();
     assert!(harness.state().site_manager.is_none());
 
@@ -420,6 +420,219 @@ fn site_manager_double_click_connects_clicked_site() {
             Some(Dialog::Secret { .. })
         ));
     }
+}
+
+#[test]
+fn site_manager_context_menu_targets_clicked_site() {
+    let mut h = harness(true);
+    let target = Site {
+        name: "Backup".into(),
+        host: "backup.example.com".into(),
+        logon: Logon::AskPassword,
+        ..Site::default()
+    };
+    let id = target.id.clone();
+    let row = "Backup\nbackup.example.com";
+    h.state_mut().sites = vec![Site::default(), target];
+    h.state_mut().open_site_manager(None);
+    h.run_steps(5);
+    h.get_by_label(row).click_secondary();
+    h.run_steps(3);
+    h.get_by_label("Delete").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Delete site?").is_some());
+    assert!(h.query_by_label("New site\nno host").is_some());
+    h.get_by_label("Cancel").click();
+    h.run_steps(3);
+    assert_eq!(h.state().sites.len(), 2);
+    h.get_by_label("New site\nno host").click_secondary();
+    h.run_steps(3);
+    h.get_by_label("Delete").click();
+    h.run_steps(3);
+    h.get_by_label("Delete site").click();
+    h.run_steps(3);
+    assert_eq!(h.state().sites.len(), 1);
+    assert_eq!(h.state().sites[0].id, id);
+    assert!(h.query_by_label("New site\nno host").is_none());
+    h.get_by_label("Close").click();
+    h.run_steps(3);
+    h.state_mut().open_site_manager(None);
+    h.run_steps(5);
+    h.get_by_label(row).click_secondary();
+    h.run_steps(3);
+    // The menu item is above the dialog's Connect button.
+    assert_eq!(h.query_all_by_label("Connect").count(), 2);
+    h.query_all_by_label("Connect")
+        .min_by_key(|node| node.rect().top() as i32)
+        .unwrap()
+        .click();
+    h.run_steps(4);
+    assert!(h.state().site_manager.is_none());
+    assert_eq!(h.state().tab.site.as_ref().unwrap().id, id);
+    assert!(matches!(h.state().dialog, Some(Dialog::Secret { .. })));
+}
+
+fn type_host(h: &mut Harness<'_, App>, host: &str) {
+    let pos = h.get_by_label("Host:").rect().right_center() + egui::vec2(115.0, 0.0);
+    h.hover_at(pos);
+    h.drag_at(pos);
+    h.drop_at(pos);
+    h.run_steps(3);
+    h.event(egui::Event::Text(host.into()));
+    h.run_steps(2);
+}
+
+#[test]
+fn site_manager_unlock_cancel_preserves_edits() {
+    let mut h = harness(true);
+    let temp = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        config_dir: temp.path().into(),
+        data_dir: temp.path().into(),
+    };
+    let key = crate::secrets::Key::derive("test master", None).unwrap();
+    h.state_mut()
+        .vault
+        .save(Some(&paths), &[], &Default::default(), Some(key))
+        .unwrap();
+    h.state_mut().vault = Vault::new(config::load_sites(&paths).unwrap().security, None);
+    h.state_mut().paths = Some(paths.clone());
+    h.state_mut().open_site_manager(None);
+    h.run_steps(6);
+    h.get_by_label("New site").click();
+    h.run_steps(3);
+    type_host(&mut h, "draft.invalid");
+    h.run_steps(8);
+    h.get_by_label("Cancel").click();
+    h.run_steps(8);
+    assert!(h.state().master.is_none());
+    assert!(config::load_sites(&paths).unwrap().sites.is_empty());
+    h.get_by_label("Retry").click();
+    h.run_steps(4);
+    h.event(egui::Event::Text("test master".into()));
+    h.run_steps(2);
+    h.get_by_label("Unlock").click();
+    h.run_steps(3);
+    wait(&mut h, "unlock and retry save", |app| app.master.is_none());
+    assert!(h.state().site_manager.is_some());
+    assert_eq!(
+        config::load_sites(&paths).unwrap().sites[0].host,
+        "draft.invalid"
+    );
+    h.run_steps(5);
+    let duplicate = h.get_by_label("New site").rect().right_center() + egui::vec2(15.0, 0.0);
+    h.hover_at(duplicate);
+    h.drag_at(duplicate);
+    h.drop_at(duplicate);
+    h.run_steps(2);
+    assert!(h.state().master.is_none());
+    let sites = config::load_sites(&paths).unwrap().sites;
+    assert_eq!(sites.len(), 2);
+    assert_ne!(sites[0].id, sites[1].id);
+    assert_eq!(sites[1].host, "draft.invalid");
+}
+
+#[test]
+fn site_manager_autosave_and_retry() {
+    let mut h = harness_with_step(true, 0.05);
+    let temp = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        config_dir: temp.path().into(),
+        data_dir: temp.path().into(),
+    };
+    h.state_mut().paths = Some(paths.clone());
+    h.state_mut().open_site_manager(None);
+    h.run_steps(8);
+    h.get_by_label("New site").click();
+    h.run_steps(4);
+    type_host(&mut h, "one.invalid");
+    h.run_steps(10);
+    assert!(h.state().sites.is_empty());
+    h.event(egui::Event::Text("a".into()));
+    h.run_steps(14);
+    assert!(h.state().sites.is_empty());
+    h.run_steps(10);
+    assert_eq!(
+        config::load_sites(&paths).unwrap().sites[0].host,
+        "one.invalida"
+    );
+    assert!(h.query_by_label("✓ Saved").is_some());
+
+    h.get_by_label("New site").click();
+    h.run_steps(4);
+    type_host(&mut h, "two.invalid");
+    h.get_by_label("New site\none.invalida").click();
+    h.run_steps(4);
+    assert_eq!(config::load_sites(&paths).unwrap().sites.len(), 2);
+
+    h.state_mut().paths.as_mut().unwrap().config_dir = temp.path().join("sites.toml");
+    h.get_by_label("New site").click();
+    h.run_steps(4);
+    type_host(&mut h, "three.invalid");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(4);
+    assert!(h.query_by_label("Save failed").is_some());
+    assert_eq!(h.state().sites.len(), 2);
+    h.state_mut().paths = Some(paths.clone());
+    h.get_by_label("Retry").click();
+    h.run_steps(4);
+    assert_eq!(config::load_sites(&paths).unwrap().sites.len(), 3);
+    h.get_by_label("New site").click();
+    h.run_steps(4);
+    type_host(&mut h, "four.invalid");
+    h.input_mut()
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(egui::ViewportEvent::Close);
+    h.run_steps(2);
+    assert_eq!(config::load_sites(&paths).unwrap().sites.len(), 4);
+}
+
+#[test]
+fn site_manager_new_site_goes_first() {
+    use egui_kittest::kittest::NodeT;
+    let mut h = harness(true);
+    let sites: Vec<_> = (0..30)
+        .map(|i| Site {
+            name: format!("Server {i}"),
+            ..Site::default()
+        })
+        .collect();
+    h.state_mut().sites = sites.clone();
+    h.state_mut().open_site_manager(None);
+    h.run_steps(5);
+    let first = "Server 0\nno host";
+    let start = h.get_by_label(first).rect().center();
+    h.hover_at(start);
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        phase: egui::TouchPhase::Move,
+        delta: egui::vec2(0.0, -800.0),
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(20);
+    assert!(
+        h.query_by_label(first)
+            .is_none_or(|node| node.rect().center().y < start.y)
+    );
+    h.get_by_label("New site").click();
+    h.run_steps(4);
+    assert_eq!(
+        h.get_by_label("New site\nno host").rect().center().y,
+        start.y
+    );
+    assert!(
+        h.query_all_by_value("New site")
+            .any(|node| node.accesskit_node().role() == egui::accesskit::Role::TextInput)
+    );
+    assert_eq!(h.state().sites.len(), 30);
+    type_host(&mut h, "new.example.com");
+    h.run_steps(6);
+    assert!(h.state().site_manager.is_some());
+    assert_eq!(h.state().sites[0].name, "New site");
+    assert_eq!(&h.state().sites[1..], sites);
 }
 
 #[test]
@@ -567,7 +780,7 @@ fn site_manager_remembers_sizes() {
     assert!(resized.x > initial.width() && resized.y > initial.height());
     assert!((list(&harness.ctx).width() - 294.0).abs() < 1.0);
 
-    harness.get_by_label("Cancel").click();
+    harness.get_by_label("Close").click();
     harness.run_steps(3);
     assert!(harness.state().site_manager.is_none());
     let mut saved = SavedMemory(None);
@@ -982,34 +1195,131 @@ fn edit_a_remote_file_and_upload_it_again() {
 }
 
 #[test]
-fn canceled_keychain_access_keeps_saved_password() {
-    use crate::secrets;
+fn saved_password_connects_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        config_dir: dir.path().into(),
+        data_dir: dir.path().into(),
+    };
+    let served = dir.path().join("served");
+    fs::create_dir(&served).unwrap();
+    fs::write(served.join("example.txt"), "example").unwrap();
+    let server = TestServer::start(&served, &paths.known_hosts());
+    let params = server.params();
+    let mut h = harness(true);
+    h.state_mut().paths = Some(paths.clone());
+    h.state_mut().sites = vec![Site {
+        host: params.host,
+        port: params.port,
+        user: params.username,
+        ..Site::default()
+    }];
+    h.state_mut().open_site_manager(None);
+    h.run_steps(5);
+    h.query_all_by_role(egui::accesskit::Role::PasswordInput)
+        .last()
+        .unwrap()
+        .click();
+    h.run_steps(2);
+    h.event(egui::Event::Text("test".into()));
+    h.run_steps(2);
+    h.get_by_label("Close").click();
+    h.run_steps(3);
+    assert!(h.state().site_manager.is_none());
+    let file = config::load_sites(&paths).unwrap();
+    let mut h = harness(true);
+    h.state_mut().paths = Some(paths);
+    h.state_mut().sites = file.sites;
+    h.state_mut().vault = Vault::new(file.security, None);
+    let site = h.state().sites[0].clone();
+    assert!(
+        h.state()
+            .vault
+            .read(&h.state().sites)
+            .unwrap()
+            .contains_key(&site.id)
+    );
+    let ctx = h.ctx.clone();
+    h.state_mut().connect_site(&ctx, &site);
+    assert!(h.state().master.is_none());
+    wait(&mut h, "saved password login", |app| {
+        app.tab.remote.row("example.txt").is_some()
+    });
+    h.state_mut().disconnect();
+}
 
-    let mut harness = harness(true);
+#[test]
+fn master_password_unlocks_once_per_session() {
+    let mut h = harness(true);
     let site = Site {
         host: "example.invalid".into(),
+        logon: Logon::AskPassword,
         ..Site::default()
     };
-    let id = site.id.clone();
-    secrets::store(&id, "test-only").unwrap();
-    secrets::DENY_ACCESS.set(true);
-    harness.state_mut().sites = vec![site];
-    harness.state_mut().open_site_manager(None);
-    harness.run_steps(5);
-    harness.get_by_label("Load from Keychain").click();
-    harness.run_steps(3);
-    assert!(
-        harness
-            .query_by_label_contains("Keychain access was canceled")
-            .is_some()
-    );
-    harness.get_by_label("Connect").click();
-    harness.run_steps(3);
-    assert!(harness.state().site_manager.is_some());
-    assert!(harness.state().tab.site.is_none());
-    harness.get_by_label("Save").click();
-    harness.run_steps(3);
-    assert!(harness.state().site_manager.is_none());
-    secrets::DENY_ACCESS.set(false);
-    assert!(secrets::load(&id).unwrap().as_deref() == Some("test-only"));
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        config_dir: dir.path().into(),
+        data_dir: dir.path().into(),
+    };
+    h.state_mut().paths = Some(paths.clone());
+    h.state_mut().sites = vec![site.clone()];
+    assert!(h.state().vault.salt().is_none());
+    crate::native_menu::request_settings(&h.ctx);
+    h.run_steps(5);
+    h.get_by_label("Enable master password").click();
+    h.run_steps(5);
+    h.event(egui::Event::Text("test master".into()));
+    h.key_press(egui::Key::Tab);
+    h.run_steps(3);
+    h.event(egui::Event::Text("test master".into()));
+    h.run_steps(2);
+    h.get_by_label("Enable").click();
+    h.run_steps(3);
+    wait(&mut h, "enable master password", |app| app.master.is_none());
+    assert!(h.state().vault.salt().is_some());
+    assert!(!h.state().vault.locked());
+    let mut memory = SavedMemory(None);
+    h.ctx.memory(|m| eframe::set_value(&mut memory, "egui", m));
+    assert!(!memory.0.unwrap().contains("test master"));
+    let file = config::load_sites(&paths).unwrap();
+    let mut h = harness(true);
+    h.state_mut().paths = Some(paths);
+    h.state_mut().sites = file.sites;
+    h.state_mut().vault = Vault::new(file.security, None);
+    h.state_mut().open_site_manager(None);
+    h.run_steps(5);
+    assert!(h.state().master.is_none());
+    h.get_by_label("Connect").click();
+    h.run_steps(4);
+    h.get_by_label("Cancel").click();
+    h.run_steps(5);
+    assert!(h.state().site_manager.is_some());
+    assert!(h.state().tab.site.is_none());
+    assert!(h.state().vault.locked());
+    h.get_by_label("Connect").click();
+    h.run_steps(4);
+    h.event(egui::Event::Text("test master".into()));
+    h.run_steps(2);
+    h.get_by_label("Unlock").click();
+    h.run_steps(3);
+    wait(&mut h, "unlock and resume connection", |app| {
+        app.master.is_none()
+    });
+    assert!(!h.state().vault.locked());
+    assert!(matches!(h.state().dialog, Some(Dialog::Secret { .. })));
+    h.state_mut().dialog = None;
+    let ctx = h.ctx.clone();
+    h.state_mut().connect_site(&ctx, &site);
+    assert!(h.state().master.is_none());
+    assert!(matches!(h.state().dialog, Some(Dialog::Secret { .. })));
+
+    h.state_mut().dialog = None;
+    crate::native_menu::request_settings(&h.ctx);
+    h.run_steps(4);
+    h.get_by_label("Enable master password").click();
+    h.run_steps(4);
+    h.get_by_label("Disable").click();
+    h.run_steps(4);
+    assert!(h.state().vault.salt().is_none());
+    assert!(!h.state().vault.locked());
 }

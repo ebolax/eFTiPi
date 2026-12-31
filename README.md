@@ -78,23 +78,42 @@ pane split in `ui.ron` across launches.
 ## Saved sites and passwords
 
 eFTiPi stores site settings in `sites.toml` and layout preferences in `ui.ron`
-under `~/Library/Application Support/org.ebolax.eftipi/`. Passwords and SSH key
-passphrases stay in macOS Keychain. In Keychain Access, search for `eftipi`
-and match the account name to the site's `id` in `sites.toml`.
+under `~/Library/Application Support/org.ebolax.eftipi/`. Site passwords, SSH key
+passphrases and S3 secret keys are encrypted together in `sites.toml`.
+Site names, hosts and usernames remain readable. Edit connection details in
+**Site Manager**. Editing authenticated fields directly in the file can
+prevent the saved passwords from opening.
 
-Opening **Site Manager** and selecting a site leave Keychain untouched.
-An empty field marked **Unchanged unless edited** can still have a saved
-password. Connecting or duplicating a site can prompt for Keychain access.
+Site Manager saves edits one second after you stop typing. Switching sites,
+connecting, closing the window (including Escape) or quitting saves pending
+changes immediately. Duplicating a site or confirming a deletion also saves
+immediately. A new site needs a host. Empty drafts are discarded on close,
+and partially filled drafts stay open until you enter a host or delete them.
+If saving fails or you cancel the unlock prompt, your edits stay in the
+window. Choose **Retry** to save them.
 
-- To replace a password, type the new value and click **Save**.
-- To remove a password, click **Load from Keychain**, clear the field and
-  click **Save**.
-- If you cancel a Keychain prompt, the saved password stays intact. You can
-  retry the action when ready.
+**Enable master password** is off by default. The built-in key only obscures
+passwords. Anyone with the app and the file can recover them.
+
+- Choose **eFTiPi → Settings… → Security → Enable master password** to use
+  a personal passphrase. Keep it safe. Forgotten master passwords cannot be
+  recovered.
+- The first connection asks for the master password. Saving changes, importing
+  sites or changing protection may require unlocking sooner. After a successful
+  unlock, all tabs share access until you quit. A site's **Ask for password**
+  login still asks for its own password.
+- Use **Change master password…** to replace the passphrase. Turning off
+  protection re-encrypts the saved passwords with the built-in key.
+- In **Site Manager**, enter a replacement password or choose **Clear saved
+  password**. Leaving the field untouched preserves it.
+
+The app uses XChaCha20-Poly1305 with a fresh nonce on each write. In master
+password mode it derives the key with Argon2id and a random salt. It does
+not store the master password. Earlier macOS Keychain entries are neither
+read nor deleted. Re-enter those passwords in Site Manager.
 
 The same folder contains `trusted_certificates`, `known_hosts` and `logs/`.
-eFTiPi keeps its own settings and keychain entries.
-It does not automatically migrate RustZilla profiles.
+eFTiPi does not automatically migrate RustZilla profiles.
 
 ## Keyboard shortcuts
 

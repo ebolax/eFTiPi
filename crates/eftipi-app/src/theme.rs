@@ -62,8 +62,25 @@ const LIGHT: Palette = Palette {
     link: Color32::from_rgb(0x1d, 0x5f, 0xd6),
 };
 
+pub fn site_name_family() -> egui::FontFamily {
+    egui::FontFamily::Name("site-name".into())
+}
+
 /// Installs the dark and the light style.
 pub fn install(ctx: &egui::Context) {
+    // RichText::strong only changes color. Use a real bold face for site names.
+    let mut fonts = egui::FontDefinitions::default();
+    let mut names = fonts.families[&egui::FontFamily::Proportional].clone();
+    if let Ok(bytes) = std::fs::read("/System/Library/Fonts/Supplemental/Arial Bold.ttf") {
+        fonts.font_data.insert(
+            "Arial Bold".into(),
+            egui::FontData::from_owned(bytes).into(),
+        );
+        names.insert(0, "Arial Bold".into());
+    }
+    fonts.families.insert(site_name_family(), names);
+    ctx.set_fonts(fonts);
+
     for (theme, palette) in [(Theme::Dark, &DARK), (Theme::Light, &LIGHT)] {
         ctx.style_mut_of(theme, |style| apply(style, palette));
     }

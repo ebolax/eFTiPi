@@ -1,5 +1,5 @@
 //! The Site Manager: saved servers, how to log in to them, and where to
-//! start. Passwords and passphrases are kept in the OS keychain.
+//! start. Only committed sites and drafts with a host are written to disk.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -10,30 +10,31 @@ use eftipi_remote::{FtpEncryption, Protocol};
 
 use crate::config::{DavPreset, Logon, Site};
 use crate::icons::{self, Icon};
-use crate::secrets;
+use crate::secrets::Passwords;
 use crate::theme;
+use zeroize::Zeroizing;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// Save the sites (and close, unless also connecting).
-    Save(Vec<Site>),
-    /// Save, then connect to the site.
-    SaveAndConnect(Vec<Site>, Box<Site>, Option<String>),
+    Save,
+    Connect(usize),
     Close,
+    Quit,
 }
 
-/// An untouched field must never be interpreted as a request to delete a password.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct SecretEdit {
-    value: String,
-    unloaded: bool,
+    // A duplicate can reference the original until the vault is unlocked.
+    source: Option<String>,
+    value: Zeroizing<String>,
     changed: bool,
 }
 
 impl SecretEdit {
-    fn ui(&mut self, ui: &mut Ui, id: &str, hint: &str, error: &mut Option<String>) {
+    fn ui(&mut self, ui: &mut Ui, id: &str, hint: &str) -> bool {
         ui.horizontal(|ui| {
-            let pending = self.unloaded && self.value.is_empty();
-            let edit = egui::TextEdit::singleline(&mut self.value)
+            let pending = self.source.is_some() && self.value.is_empty();
+            let mut field = egui::TextEdit::singleline(&mut *self.value)
                 .id_salt(id)
                 .password(true)
                 .desired_width(220.0)
@@ -41,33 +42,34 @@ impl SecretEdit {
                     "Unchanged unless edited"
                 } else {
                     hint
-                });
-            if ui.add(edit).changed() {
-                self.changed = !self.unloaded || !self.value.is_empty();
-            }
-            if pending && !self.changed && ui.button("Load from Keychain").clicked() {
-                match secrets::load(id) {
-                    Ok(value) => {
-                        self.value = value.unwrap_or_default();
-                        self.unloaded = false;
-                        *error = None;
-                    }
-                    Err(e) => *error = Some(e),
+                })
+                .show(ui);
+            field.state.clear_undoer();
+            let clear = pending && ui.button("Clear saved password").clicked();
+            if clear || field.response.changed() {
+                self.changed = true;
+                if self.value.is_empty() {
+                    self.source = None;
                 }
+                return true;
             }
-        });
+            false
+        })
+        .inner
     }
 }
 
 pub struct SiteManager {
-    sites: Vec<Site>,
+    pub sites: Vec<Site>,
     selected: Option<usize>,
     secrets: HashMap<String, SecretEdit>,
-    /// Sites deleted: their secrets go too.
-    deleted: Vec<String>,
     /// Whether a key file is a security key's, by path.
     key_kinds: HashMap<String, KeyKind>,
-    error: Option<String>,
+    pub error: Option<String>,
+    drafts: std::collections::HashSet<String>,
+    delete: Option<usize>,
+    save_at: Option<f64>,
+    saved: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -90,12 +92,11 @@ impl SiteManager {
             .collect();
         let secrets = sites
             .iter()
-            .filter(|s| matches!(s.logon, Logon::Normal | Logon::KeyFile))
-            .map(|s| {
+            .map(|site| {
                 (
-                    s.id.clone(),
+                    site.id.clone(),
                     SecretEdit {
-                        unloaded: true,
+                        source: Some(site.id.clone()),
                         ..Default::default()
                     },
                 )
@@ -105,47 +106,98 @@ impl SiteManager {
             sites,
             selected,
             secrets,
-            deleted: Vec::new(),
             key_kinds,
             error: None,
+            drafts: Default::default(),
+            delete: None,
+            save_at: None,
+            saved: false,
         }
     }
 
-    fn secret(&self, site: &Site) -> Result<Option<String>, String> {
-        let supplied = self
-            .secrets
-            .get(&site.id)
-            .filter(|edit| !edit.unloaded || edit.changed)
-            .map(|edit| edit.value.clone());
-        secrets::resolve(site, supplied)
+    fn draft(&self, site: &Site) -> bool {
+        self.drafts.contains(&site.id) && site.host.trim().is_empty()
     }
 
-    fn save_secrets(&mut self) -> Result<(), String> {
-        for site in &self.sites {
-            if let Some(edit) = self.secrets.get_mut(&site.id)
-                && edit.changed
-                && matches!(site.logon, Logon::Normal | Logon::KeyFile)
-            {
-                secrets::store(&site.id, &edit.value)?;
-                edit.changed = false;
-                edit.unloaded = false;
+    pub fn ready_sites(&self) -> impl Iterator<Item = &Site> {
+        self.sites.iter().filter(|s| !self.draft(s))
+    }
+
+    pub fn incomplete(&self) -> Option<usize> {
+        self.sites.iter().position(|site| {
+            self.draft(site)
+                && (self
+                    .secrets
+                    .get(&site.id)
+                    .is_some_and(|edit| !edit.value.is_empty())
+                    || *site
+                        != Site {
+                            id: site.id.clone(),
+                            ..Site::default()
+                        })
+        })
+    }
+
+    pub fn select_draft(&mut self, index: usize) {
+        self.selected = Some(index);
+    }
+
+    pub fn unchanged(&self, sites: &[Site]) -> bool {
+        self.ready_sites().eq(sites)
+            && self
+                .ready_sites()
+                .all(|site| !self.secrets.get(&site.id).is_some_and(|edit| edit.changed))
+    }
+
+    pub fn committed(&mut self, sites: &[Site]) {
+        for site in sites {
+            self.drafts.remove(&site.id);
+            let edit = self.secrets.entry(site.id.clone()).or_default();
+            edit.source = Some(site.id.clone());
+            edit.changed = false;
+        }
+        self.saved = true;
+        self.error = None;
+        self.save_at = None;
+    }
+
+    pub fn add_imports(&mut self, sites: &[Site]) {
+        for site in sites {
+            self.secrets.insert(
+                site.id.clone(),
+                SecretEdit {
+                    source: Some(site.id.clone()),
+                    ..Default::default()
+                },
+            );
+        }
+        self.sites.extend_from_slice(sites);
+    }
+
+    pub fn passwords(&self, saved: &Passwords) -> Passwords {
+        let mut passwords = Passwords::new();
+        for site in self.ready_sites() {
+            let Some(edit) = self.secrets.get(&site.id) else {
+                continue;
+            };
+            if !edit.value.is_empty() && matches!(site.logon, Logon::Normal | Logon::KeyFile) {
+                passwords.insert(site.id.clone(), edit.value.clone());
+            } else if let Some(value) = edit.source.as_ref().and_then(|id| saved.get(id)) {
+                passwords.insert(site.id.clone(), value.clone());
             }
         }
-        while let Some(id) = self.deleted.last() {
-            secrets::forget(id)?;
-            self.deleted.pop();
-        }
-        Ok(())
+        passwords
     }
 
     pub fn ui(&mut self, ctx: &egui::Context) -> Option<Outcome> {
-        if !egui::Popup::is_any_open(ctx)
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            return Some(Outcome::Close);
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.save_at = None;
+            return Some(Outcome::Quit);
         }
         let mut outcome = None;
         let mut open = true;
+        let previous = self.selected;
+        let count = self.sites.len();
         egui::Window::new("Site Manager")
             .open(&mut open)
             .collapsible(false)
@@ -154,46 +206,71 @@ impl SiteManager {
             .show(ctx, |ui| {
                 outcome = self.contents(ui);
             });
-        if !open {
-            return Some(Outcome::Close);
+        if let Some(index) = self.delete {
+            let mut cancel = false;
+            let modal = egui::Modal::new("delete-site".into()).show(ctx, |ui| {
+                ui.set_width(340.0);
+                ui.heading("Delete site?");
+                ui.label(format!(
+                    "Delete “{}” and its saved password?",
+                    self.sites[index].name
+                ));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(theme::danger_button("Delete site")).clicked() {
+                        let site = self.sites.remove(index);
+                        self.secrets.remove(&site.id);
+                        self.drafts.remove(&site.id);
+                        self.selected = self.sites.len().checked_sub(1).map(|last| index.min(last));
+                        self.delete = None;
+                        outcome = Some(Outcome::Save);
+                    }
+                    cancel = ui.add(theme::secondary_button("Cancel")).clicked();
+                });
+            });
+            if cancel || modal.should_close() {
+                self.delete = None;
+            }
+            if self.delete.is_some() {
+                return None;
+            }
+        } else if !open
+            || (!egui::Popup::is_any_open(ctx)
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
+        {
+            outcome = Some(Outcome::Close);
+        }
+        if self.selected != previous || self.sites.len() != count {
+            outcome.get_or_insert(Outcome::Save);
+        }
+        if let Some(deadline) = self.save_at {
+            let remaining = deadline - ctx.input(|input| input.time);
+            if remaining <= 0.0 {
+                outcome.get_or_insert(Outcome::Save);
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+            }
+        }
+        if outcome.is_some() {
+            self.save_at = None;
         }
         outcome
     }
 
-    fn save_and_connect(&mut self, index: usize) -> Result<Outcome, String> {
-        let site = &self.sites[index];
-        let secret = self.secret(site)?;
-        self.save_secrets()?;
-        Ok(Outcome::SaveAndConnect(
-            self.sites.clone(),
-            Box::new(self.sites[index].clone()),
-            secret,
-        ))
-    }
-
     fn contents(&mut self, ui: &mut Ui) -> Option<Outcome> {
         let mut connect = None;
+        let mut delete = None;
         let has_host = |site: &Site| !site.host.trim().is_empty();
         let mut outcome = None;
         egui::Panel::bottom("site-manager-buttons")
             .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 8)))
             .show(ui, |ui| {
-                if let Some(error) = &self.error {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let can_connect = self
                         .selected
                         .and_then(|i| self.sites.get(i))
                         .is_some_and(has_host);
-                    if ui.add(theme::secondary_button("Cancel")).clicked() {
+                    if ui.add(theme::secondary_button("Close")).clicked() {
                         outcome = Some(Outcome::Close);
-                    }
-                    if ui.add(theme::secondary_button("Save")).clicked() {
-                        match self.save_secrets() {
-                            Ok(()) => outcome = Some(Outcome::Save(self.sites.clone())),
-                            Err(e) => self.error = Some(e),
-                        }
                     }
                     if ui
                         .add_enabled(can_connect, theme::primary_button("Connect"))
@@ -201,6 +278,21 @@ impl SiteManager {
                     {
                         connect = self.selected;
                     }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        if let Some(error) = &self.error {
+                            ui.colored_label(ui.visuals().error_fg_color, "Save failed")
+                                .on_hover_text(error);
+                            if ui.button("Retry").clicked() {
+                                outcome = Some(Outcome::Save);
+                            }
+                        } else if self.selected.is_some_and(|i| self.draft(&self.sites[i])) {
+                            ui.weak("Enter a host to save this site, or discard it with Delete.");
+                        } else if self.save_at.is_some() {
+                            ui.weak("Saving…");
+                        } else if self.saved {
+                            ui.weak("✓ Saved");
+                        }
+                    });
                 });
             });
         // Window resizing measures minimum content in a narrow sizing pass.
@@ -220,11 +312,15 @@ impl SiteManager {
                 bottom: 0,
             }))
             .show(ui, |ui| {
+                let mut scroll_to_top = false;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     if icons::icon_text_button(ui, Icon::Plus, "New site").clicked() {
-                        self.sites.push(Site::default());
-                        self.selected = Some(self.sites.len() - 1);
+                        let site = Site::default();
+                        self.drafts.insert(site.id.clone());
+                        self.sites.insert(0, site);
+                        self.selected = Some(0);
+                        scroll_to_top = true;
                     }
                     let any = self.selected.is_some();
                     if ui
@@ -236,23 +332,13 @@ impl SiteManager {
                         && let Some(i) = self.selected
                     {
                         let mut copy = self.sites[i].clone();
-                        let secret = match self.secret(&copy) {
-                            Ok(value) => value.unwrap_or_default(),
-                            Err(e) => {
-                                self.error = Some(e);
-                                return;
-                            }
-                        };
+                        let edit = self.secrets.get(&copy.id).cloned().unwrap_or_default();
                         copy.id = crate::config::new_id();
                         copy.name = format!("Copy of {}", copy.name);
-                        self.secrets.insert(
-                            copy.id.clone(),
-                            SecretEdit {
-                                changed: !secret.is_empty(),
-                                value: secret,
-                                unloaded: false,
-                            },
-                        );
+                        if copy.host.trim().is_empty() {
+                            self.drafts.insert(copy.id.clone());
+                        }
+                        self.secrets.insert(copy.id.clone(), edit);
                         self.sites.insert(i + 1, copy);
                         self.selected = Some(i + 1);
                     }
@@ -264,17 +350,15 @@ impl SiteManager {
                         .clicked()
                         && let Some(i) = self.selected
                     {
-                        let site = self.sites.remove(i);
-                        self.deleted.push(site.id);
-                        self.selected = if self.sites.is_empty() {
-                            None
-                        } else {
-                            Some(i.min(self.sites.len() - 1))
-                        };
+                        delete = Some(i);
                     }
                 });
                 ui.separator();
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                let mut list = egui::ScrollArea::vertical();
+                if scroll_to_top {
+                    list = list.vertical_scroll_offset(0.0);
+                }
+                list.show(ui, |ui| {
                     for (i, site) in self.sites.iter().enumerate() {
                         let label = if site.name.trim().is_empty() {
                             "(unnamed)"
@@ -291,14 +375,22 @@ impl SiteManager {
                             Logon::KeyFile => Icon::Key,
                             _ => Icon::Server,
                         };
-                        let text = RichText::new(format!(
-                            "{label}\n{}",
-                            if site.host.is_empty() {
-                                "no host"
-                            } else {
-                                &site.host
-                            }
-                        ));
+                        let host = if site.host.is_empty() {
+                            "no host"
+                        } else {
+                            &site.host
+                        };
+                        let mut font = egui::TextStyle::Button.resolve(ui.style());
+                        let mut text = egui::text::LayoutJob::default();
+                        let color = egui::Color32::PLACEHOLDER;
+                        let bold = egui::FontId::new(font.size, theme::site_name_family());
+                        text.append(label, 0.0, egui::TextFormat::simple(bold, color));
+                        font.size -= 2.0;
+                        text.append(
+                            &format!("\n{host}"),
+                            0.0,
+                            egui::TextFormat::simple(font, color),
+                        );
                         let selected = self.selected == Some(i);
                         let button = egui::Button::image_and_text(icon.sized(ui, 20.0), text)
                             .selected(selected)
@@ -310,35 +402,50 @@ impl SiteManager {
                             button
                         };
                         let response = ui.add(button);
-                        if response.clicked() {
+                        if response.clicked() || response.secondary_clicked() {
                             self.selected = Some(i);
                             if response.double_clicked() && has_host(site) {
                                 connect = Some(i);
                             }
                         }
+                        response.context_menu(|ui| {
+                            ui.set_min_width(130.0);
+                            if icons::menu_item(ui, Icon::Connect, "Connect", has_host(site)) {
+                                connect = Some(i);
+                                ui.close();
+                            }
+                            ui.separator();
+                            if icons::menu_item(ui, Icon::Trash, "Delete", true) {
+                                delete = Some(i);
+                                ui.close();
+                            }
+                        });
                     }
                     if self.sites.is_empty() {
                         ui.weak("No sites yet: add one with New site.");
                     }
                 });
             });
+        if delete.is_some() {
+            self.delete = delete;
+        }
         egui::CentralPanel::default().show(ui, |ui| {
             let Some(index) = self.selected else {
                 ui.weak("Select a site, or add one.");
                 return;
             };
-            self.form(ui, index);
-        });
-        if let Some(index) = connect {
-            match self.save_and_connect(index) {
-                Ok(result) => return Some(result),
-                Err(error) => self.error = Some(error),
+            let before = self.sites[index].clone();
+            if self.form(ui, index) || before != self.sites[index] {
+                self.error = None;
+                self.save_at = Some(ui.input(|i| i.time) + 1.0);
+                ui.ctx().request_repaint();
             }
-        }
-        outcome
+        });
+        connect.map(Outcome::Connect).or(outcome)
     }
 
-    fn form(&mut self, ui: &mut Ui, index: usize) {
+    fn form(&mut self, ui: &mut Ui, index: usize) -> bool {
+        let mut password_changed = false;
         let id = self.sites[index].id.clone();
         let logon = self.sites[index].logon;
         let key_kind = (logon == Logon::KeyFile).then(|| {
@@ -485,7 +592,7 @@ impl SiteManager {
                 match site.logon {
                     Logon::Normal => {
                         ui.label(if s3 { "Secret key:" } else { "Password:" });
-                        secret.ui(ui, &id, "", &mut self.error);
+                        password_changed = secret.ui(ui, &id, "");
                         ui.end_row();
                     }
                     Logon::KeyFile => {
@@ -545,7 +652,7 @@ impl SiteManager {
                         } else {
                             "if the key file has one"
                         };
-                        secret.ui(ui, &id, hint, &mut self.error);
+                        password_changed = secret.ui(ui, &id, hint);
                         ui.end_row();
                     }
                     Logon::Agent => {
@@ -612,6 +719,7 @@ impl SiteManager {
                 });
                 ui.end_row();
             });
+        password_changed
     }
 }
 
@@ -670,46 +778,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keychain_changes_require_an_edit_and_failed_writes_can_be_retried() {
+    fn password_edits_preserve_untouched_entries_and_remove_deleted_sites() {
         let site = Site::default();
         let id = site.id.clone();
-        secrets::store(&id, "original").unwrap();
-        let mut manager = SiteManager::new(vec![site.clone()], None);
-        secrets::DENY_ACCESS.set(true);
-        assert!(manager.secret(&site).is_err());
-        manager.save_secrets().unwrap();
-        let edit = manager.secrets.get_mut(&id).unwrap();
-        edit.value = "replacement".into();
-        edit.changed = true;
-        assert!(manager.save_secrets().is_err());
-        secrets::DENY_ACCESS.set(false);
-        assert!(secrets::load(&id).unwrap().as_deref() == Some("original"));
-        manager.save_secrets().unwrap();
-        assert!(secrets::load(&id).unwrap().as_deref() == Some("replacement"));
-        let edit = manager.secrets.get_mut(&id).unwrap();
-        edit.value.clear();
-        edit.changed = true;
-        manager.save_secrets().unwrap();
-        assert!(secrets::load(&id).unwrap().is_none());
-    }
-
-    #[test]
-    fn only_password_and_key_file_logons_read_keychain() {
-        let mut site = Site::default();
-        secrets::DENY_ACCESS.set(true);
-        for logon in [
-            Logon::Anonymous,
-            Logon::Agent,
-            Logon::AskPassword,
-            Logon::AwsProfile,
-        ] {
-            site.logon = logon;
-            assert!(secrets::resolve(&site, None).unwrap().is_none());
-        }
-        for logon in [Logon::Normal, Logon::KeyFile] {
-            site.logon = logon;
-            assert!(secrets::resolve(&site, None).is_err());
-        }
-        secrets::DENY_ACCESS.set(false);
+        let mut manager = SiteManager::new(vec![site], None);
+        let saved = Passwords::from([(id.clone(), Zeroizing::new("old".into()))]);
+        assert!(manager.passwords(&saved)[&id].as_str() == "old");
+        manager.secrets.get_mut(&id).unwrap().value.push_str("new");
+        assert!(manager.passwords(&saved)[&id].as_str() == "new");
+        manager.secrets.insert(id.clone(), SecretEdit::default());
+        assert!(manager.passwords(&saved).is_empty());
+        manager.sites.clear();
+        assert!(manager.passwords(&saved).is_empty());
     }
 }

@@ -11,9 +11,14 @@ define_class!(
     #[unsafe(super = NSObject)]
     #[thread_kind = MainThreadOnly]
     #[ivars = egui::Context]
-    struct EftipiSettingsTarget;
+    struct EftipiMenuTarget;
 
-    impl EftipiSettingsTarget {
+    impl EftipiMenuTarget {
+        #[unsafe(method(quitEftipi:))]
+        fn quit(&self, _sender: &AnyObject) {
+            self.ivars().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
         #[unsafe(method(showSettings:))]
         fn show_settings(&self, _sender: &AnyObject) {
             request_settings(self.ivars());
@@ -44,9 +49,9 @@ pub fn install(ctx: &egui::Context) {
         return;
     };
 
-    let target = EftipiSettingsTarget::alloc(mtm).set_ivars(ctx.clone());
+    let target = EftipiMenuTarget::alloc(mtm).set_ivars(ctx.clone());
     // SAFETY: NSObject's init returns the initialized receiver.
-    let target: Retained<EftipiSettingsTarget> = unsafe { msg_send![super(target), init] };
+    let target: Retained<EftipiMenuTarget> = unsafe { msg_send![super(target), init] };
     // SAFETY: showSettings: takes the sender and returns void. The menu item
     // retains the target as its represented object since setTarget is weak.
     let item = unsafe {
@@ -64,6 +69,20 @@ pub fn install(ctx: &egui::Context) {
         item.setTarget(Some(&target));
         item
     };
+    // Route Command-Q through the same cancellable close request as the window.
+    for index in 0..menu.numberOfItems() {
+        if let Some(quit) = menu.itemAtIndex(index)
+            && quit.action() == Some(sel!(terminate:))
+        {
+            // SAFETY: quitEftipi: has the menu action signature. The Settings
+            // item above retains the shared target for the menu's lifetime.
+            unsafe {
+                quit.setAction(Some(sel!(quitEftipi:)));
+                quit.setTarget(Some(&target));
+            }
+            break;
+        }
+    }
     // winit puts About and a separator before Services.
     menu.insertItem_atIndex(&item, 2);
     menu.insertItem_atIndex(&NSMenuItem::separatorItem(mtm), 3);

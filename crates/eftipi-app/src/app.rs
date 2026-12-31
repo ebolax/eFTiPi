@@ -273,6 +273,7 @@ pub struct App {
     queue_tab: QueueTab,
     /// The exists dialog's choice.
     exists_choice: Exists,
+    /// Remember the checkbox across tabs until quit. Each answer still applies to one batch.
     exists_all: bool,
 }
 
@@ -2578,14 +2579,21 @@ impl App {
                 conflict.target_modified,
             );
             ui.add_space(8.0);
-            for option in [
-                Exists::Overwrite,
-                Exists::OverwriteIfNewer,
-                Exists::Resume,
-                Exists::Skip,
-            ] {
-                ui.radio_value(&mut self.exists_choice, option, option.label());
-            }
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.spacing_mut().interact_size.y = 18.0;
+                for option in Exists::ALL
+                    .into_iter()
+                    .filter(|option| *option != Exists::Ask)
+                {
+                    let radio = ui.radio_value(&mut self.exists_choice, option, option.label());
+                    if option == Exists::Rename {
+                        radio.on_hover_text(
+                            "Keep both files by adding a number before the extension.",
+                        );
+                    }
+                }
+            });
             ui.add_space(4.0);
             let all = if waiting == 2 {
                 "Do this for the other file too".to_owned()
@@ -2608,11 +2616,11 @@ impl App {
             && !modal.any_popup_open
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         if cancel || escape {
-            self.exists_all = false;
             self.tab_at(tab).transfers.cancel(item.id);
         } else if let Some(action) = decided {
-            let all = std::mem::take(&mut self.exists_all);
-            self.tab_at(tab).transfers.decide(item.id, action, all);
+            self.tab_at(tab)
+                .transfers
+                .decide(item.id, action, self.exists_all);
         }
     }
 

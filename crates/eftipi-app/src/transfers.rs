@@ -3,7 +3,7 @@
 //! directory is expanded into its files by the worker that takes it.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -29,17 +29,23 @@ pub enum Exists {
     Ask,
     Overwrite,
     OverwriteIfNewer,
+    OverwriteIfDifferentSize,
+    OverwriteIfDifferentSizeOrNewer,
     /// Continue a partial file: appends what's missing.
     Resume,
+    Rename,
     Skip,
 }
 
 impl Exists {
-    pub const ALL: [Exists; 5] = [
+    pub const ALL: [Exists; 8] = [
         Exists::Ask,
         Exists::Overwrite,
         Exists::OverwriteIfNewer,
+        Exists::OverwriteIfDifferentSize,
+        Exists::OverwriteIfDifferentSizeOrNewer,
         Exists::Resume,
+        Exists::Rename,
         Exists::Skip,
     ];
 
@@ -48,7 +54,12 @@ impl Exists {
             Exists::Ask => "Ask",
             Exists::Overwrite => "Overwrite",
             Exists::OverwriteIfNewer => "Overwrite if source newer",
+            Exists::OverwriteIfDifferentSize => "Overwrite if different size",
+            Exists::OverwriteIfDifferentSizeOrNewer => {
+                "Overwrite if different size or source newer"
+            }
             Exists::Resume => "Resume",
+            Exists::Rename => "Rename",
             Exists::Skip => "Skip",
         }
     }
@@ -428,7 +439,7 @@ fn worker(shared: Arc<Shared>, connection: Arc<dyn Server>, generation: u64, ctx
     };
     let mut sftp: Option<Box<dyn Session>> = None;
     loop {
-        let job = {
+        let mut job = {
             let mut queue = shared.queue.lock().expect("queue mutex");
             loop {
                 if queue.generation != generation {
@@ -463,7 +474,7 @@ fn worker(shared: Arc<Shared>, connection: Arc<dyn Server>, generation: u64, ctx
             },
         };
         let policy = shared.queue.lock().expect("queue mutex").policy;
-        let outcome = run(session, &shared, &job, policy, &ctx);
+        let outcome = run(session, &shared, &mut job, policy, &ctx);
         let what = match job.direction {
             Direction::Upload => format!("{} -> {}", job.local.display(), job.remote),
             Direction::Download => format!("{} -> {}", job.remote, job.local.display()),
@@ -537,10 +548,79 @@ fn finish(shared: &Shared, id: u64, outcome: Outcome) {
     shared.wake.notify_all();
 }
 
+/// Insert a number before the last extension, including for names like .env.
+fn numbered_path(path: &Path, number: u64) -> PathBuf {
+    let mut name = path.file_stem().unwrap_or_default().to_os_string();
+    name.push(format!(" {number}"));
+    if let Some(extension) = path.extension() {
+        name.push(".");
+        name.push(extension);
+    }
+    path.with_file_name(name)
+}
+
+fn rename_target(
+    session: &mut dyn Session,
+    shared: &Shared,
+    job: &mut Item,
+) -> Result<(), eftipi_remote::Error> {
+    for number in 1.. {
+        if job.cancel.load(Ordering::SeqCst) {
+            return Err(eftipi_remote::Error::cancelled());
+        }
+        match job.direction {
+            Direction::Download => {
+                let candidate = numbered_path(&job.local, number);
+                match fs::File::create_new(&candidate) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => {
+                        return Err(eftipi_remote::Error::new(format!(
+                            "creating {}: {e}",
+                            candidate.display()
+                        )));
+                    }
+                }
+                job.local = candidate;
+                if let Some(item) = shared.queue.lock().expect("queue mutex").item(job.id) {
+                    item.local.clone_from(&job.local);
+                }
+            }
+            Direction::Upload => {
+                let candidate = numbered_path(Path::new(&job.remote), number)
+                    .to_string_lossy()
+                    .into_owned();
+                let checked_at = Instant::now();
+                if session.stat(&candidate)?.is_some() {
+                    continue;
+                }
+                // Claim the name under the queue lock, accounting for uploads that
+                // finished while the server was answering the stat request.
+                let mut queue = shared.queue.lock().expect("queue mutex");
+                if queue.items.iter().any(|other| {
+                    other.direction == Direction::Upload
+                        && other.server == job.server
+                        && other.remote == candidate
+                        && (!other.state.finished()
+                            || other.finished_at.is_some_and(|at| at >= checked_at))
+                }) {
+                    continue;
+                }
+                job.remote = candidate;
+                if let Some(item) = queue.item(job.id) {
+                    item.remote.clone_from(&job.remote);
+                }
+            }
+        }
+        return Ok(());
+    }
+    unreachable!()
+}
+
 fn run(
     sftp: &mut Box<dyn Session>,
     shared: &Shared,
-    job: &Item,
+    job: &mut Item,
     policy: Exists,
     ctx: &egui::Context,
 ) -> Outcome {
@@ -549,7 +629,8 @@ fn run(
         ErrorKind::Disconnected => Outcome::Lost(e.message),
         _ => Outcome::Failed(e.message),
     };
-    let cancelled = || job.cancel.load(Ordering::SeqCst);
+    let cancel = job.cancel.clone();
+    let cancelled = || cancel.load(Ordering::SeqCst);
     let action = job.exists.unwrap_or(policy);
     match (job.direction, job.is_dir) {
         (Direction::Download, true) => {
@@ -621,7 +702,18 @@ fn run(
                 Ok(remote) => remote,
                 Err(e) => return lost_or_failed(e),
             };
-            let local = fs::metadata(&job.local).ok();
+            let local = if direction == Direction::Download && action == Exists::Rename {
+                // A dangling link also occupies the target name.
+                match fs::symlink_metadata(&job.local) {
+                    Ok(metadata) => Some(metadata),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => {
+                        return Outcome::Failed(format!("checking {}: {e}", job.local.display()));
+                    }
+                }
+            } else {
+                fs::metadata(&job.local).ok()
+            };
             let (source, target) = match direction {
                 Direction::Download => {
                     let Some(remote) = remote else {
@@ -654,7 +746,21 @@ fn run(
                     }
                     Exists::Overwrite => 0,
                     Exists::Skip => return Outcome::Skipped("the file exists".into()),
-                    Exists::OverwriteIfNewer => {
+                    Exists::Rename => {
+                        if let Err(e) = rename_target(sftp.as_mut(), shared, job) {
+                            return lost_or_failed(e);
+                        }
+                        0
+                    }
+                    Exists::OverwriteIfDifferentSize | Exists::OverwriteIfDifferentSizeOrNewer
+                        if source.0 != target_size =>
+                    {
+                        0
+                    }
+                    Exists::OverwriteIfDifferentSize => {
+                        return Outcome::Skipped("the sizes are equal".into());
+                    }
+                    Exists::OverwriteIfNewer | Exists::OverwriteIfDifferentSizeOrNewer => {
                         // In whole seconds: SFTP has no more.
                         let secs = |t: Option<SystemTime>| {
                             t.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
@@ -803,6 +909,97 @@ mod tests {
             .filter(|i| !i.is_dir)
             .map(|i| (i.remote.clone(), i.state.clone()))
             .collect()
+    }
+
+    #[test]
+    fn numbered_names_preserve_extensions() {
+        for (input, expected) in [
+            ("report.txt", "report 1.txt"),
+            ("dir/file", "dir/file 1"),
+            (".env", ".env 1"),
+            ("archive.tar.gz", "archive.tar 1.gz"),
+        ] {
+            assert_eq!(numbered_path(Path::new(input), 1), Path::new(expected));
+        }
+    }
+
+    #[test]
+    fn numbered_copies_and_conditional_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let served = dir.path().join("served");
+        let server = TestServer::start(&served, &dir.path().join("known_hosts"));
+        let connection =
+            eftipi_remote::connect(&eftipi_remote::Params::Sftp(server.params())).unwrap();
+        let name = connection.name().to_owned();
+        let mut transfers = Transfers::new(Exists::Rename);
+        transfers.start(connection, 2, egui::Context::default());
+        let local = dir.path().join("report.txt");
+        let remote = served.join("report.txt");
+        fs::write(&local, "local").unwrap();
+        fs::write(&remote, "other").unwrap();
+        let item = |direction| NewItem {
+            direction,
+            local: local.clone(),
+            remote: "/report.txt".into(),
+            is_dir: false,
+            size: 5,
+        };
+        for (direction, folder, content) in [
+            (Direction::Upload, served.as_path(), "local"),
+            (Direction::Download, dir.path(), "other"),
+        ] {
+            fs::write(folder.join("report 1.txt"), "existing").unwrap();
+            transfers.add(&name, vec![item(direction), item(direction)]);
+            settle(&transfers);
+            assert!(states(&transfers).iter().all(|(_, s)| *s == State::Done));
+            assert_eq!(
+                fs::read_to_string(folder.join("report 1.txt")).unwrap(),
+                "existing"
+            );
+            for i in [2, 3] {
+                let path = format!("report {i}.txt");
+                assert_eq!(fs::read_to_string(folder.join(&path)).unwrap(), content);
+                assert!(transfers.queue().items.iter().any(|t| match direction {
+                    Direction::Upload => t.remote == format!("/{path}"),
+                    Direction::Download => t.local == folder.join(&path),
+                }));
+            }
+            transfers.remove_finished();
+        }
+        assert_eq!(fs::read_to_string(&local).unwrap(), "local");
+        assert_eq!(fs::read_to_string(&remote).unwrap(), "other");
+
+        let copy = |action| {
+            let id = transfers.add_with(&name, vec![item(Direction::Upload)], Some(action))[0];
+            settle(&transfers);
+            transfers.state_of(id).unwrap()
+        };
+        let modified = |file: &Path, secs| {
+            fs::File::open(file)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        };
+        modified(&local, 2000);
+        modified(&remote, 1000);
+        assert!(matches!(
+            copy(Exists::OverwriteIfDifferentSize),
+            State::Skipped(_)
+        ));
+        assert_eq!(copy(Exists::OverwriteIfDifferentSizeOrNewer), State::Done);
+        assert_eq!(fs::read_to_string(&remote).unwrap(), "local");
+        modified(&local, 1000);
+        modified(&remote, 2000);
+        assert!(matches!(
+            copy(Exists::OverwriteIfDifferentSizeOrNewer),
+            State::Skipped(_)
+        ));
+        fs::write(&local, "different").unwrap();
+        modified(&local, 1000);
+        assert_eq!(copy(Exists::OverwriteIfDifferentSizeOrNewer), State::Done);
+        fs::write(&local, "abc").unwrap();
+        assert_eq!(copy(Exists::OverwriteIfDifferentSize), State::Done);
+        assert_eq!(fs::read_to_string(&remote).unwrap(), "abc");
     }
 
     #[test]

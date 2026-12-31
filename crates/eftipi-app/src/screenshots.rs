@@ -242,7 +242,20 @@ fn target_exists_asks() {
     });
     harness.state_mut().exists_choice = Exists::Resume;
     save(&mut harness, "exists");
+    for label in [
+        "Overwrite if different size",
+        "Overwrite if different size or source newer",
+        "Rename",
+    ] {
+        assert!(harness.query_by_label(label).is_some());
+    }
+    harness.set_size(egui::vec2(760.0, 480.0));
+    harness.run_steps(5);
+    assert!(harness.get_by_label("OK").rect().bottom() <= 480.0);
+    assert!(harness.get_by_label("The file already exists").rect().top() >= 0.0);
     harness.get_by_label("OK").click();
+    harness.run_steps(3);
+    harness.set_size(egui::vec2(1280.0, 800.0));
     wait(&mut harness, "the resumed download", |app| {
         app.tab
             .transfers
@@ -291,39 +304,51 @@ fn target_exists_asks() {
     });
     assert_eq!(harness.state().settings.exists, Exists::Ask);
     assert_eq!(harness.state().tab.transfers.queue().policy, Exists::Ask);
-    harness
-        .state_mut()
-        .remote_action(Action::Transfer(vec!["deploy.sh".into()]));
-    wait(&mut harness, "another conflict", |app| {
-        app.tab
-            .transfers
-            .queue()
-            .items
-            .iter()
-            .any(|i| matches!(i.state, State::Asking(_)))
-    });
-    harness.run_steps(4);
-    harness
-        .get_by_label("Apply to remaining conflicts in this transfer")
-        .click();
-    harness.run_steps(2);
     assert!(harness.state().exists_all);
-    harness.key_press(egui::Key::Escape);
-    harness.run_steps(4);
-    assert!(!harness.state().exists_all);
-    assert!(harness.query_by_label("Cancel transfer").is_none());
-    assert_eq!(
+    let mut saved = SavedMemory(None);
+    eframe::App::save(harness.state_mut(), &mut saved);
+    let mut restarted = self::harness(true);
+    restarted.state_mut().settings = eframe::get_value(&saved, "settings").unwrap();
+    assert!(!restarted.state().exists_all);
+
+    // Keep the checkbox through cancellation, then uncheck it for subsequent copies.
+    for (expected, uncheck) in [(true, false), (true, true), (false, false)] {
         harness
-            .state()
-            .tab
-            .transfers
-            .queue()
-            .items
-            .last()
-            .unwrap()
-            .state,
-        State::Cancelled
-    );
+            .state_mut()
+            .remote_action(Action::Transfer(vec!["deploy.sh".into()]));
+        wait(&mut harness, "another conflict", |app| {
+            app.tab
+                .transfers
+                .queue()
+                .items
+                .iter()
+                .any(|i| matches!(i.state, State::Asking(_)))
+        });
+        harness.run_steps(4);
+        assert_eq!(harness.state().exists_all, expected);
+        if uncheck {
+            harness
+                .get_by_label("Apply to remaining conflicts in this transfer")
+                .click();
+            harness.run_steps(2);
+            assert!(!harness.state().exists_all);
+        }
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(4);
+        assert!(harness.query_by_label("Cancel transfer").is_none());
+        assert_eq!(
+            harness
+                .state()
+                .tab
+                .transfers
+                .queue()
+                .items
+                .last()
+                .unwrap()
+                .state,
+            State::Cancelled
+        );
+    }
     assert_eq!(
         fs::read_to_string(local.join("deploy.sh")).unwrap(),
         "local"
@@ -1224,13 +1249,13 @@ fn transfer_menu_sets_default_conflict_policy() {
     assert!(h.query_by_label("If the file exists").is_none());
     h.get_by_label("Transfer").click();
     h.run_steps(3);
-    h.get_by_label("Skip").click();
+    h.get_by_label("Rename").click();
     h.run_steps(3);
-    assert_eq!(h.state().tab.transfers.queue().policy, Exists::Skip);
+    assert_eq!(h.state().tab.transfers.queue().policy, Exists::Rename);
     let mut saved = SavedMemory(None);
     eframe::App::save(h.state_mut(), &mut saved);
     let restored: Settings = eframe::get_value(&saved, "settings").unwrap();
-    assert_eq!(restored.exists, Exists::Skip);
+    assert_eq!(restored.exists, Exists::Rename);
 }
 
 #[test]
@@ -1314,6 +1339,39 @@ fn ftps_certificate_then_listing() {
         "# Notes\n"
     );
     save(&mut harness, "ftps");
+
+    fs::write(served.join("notes 1.md"), "existing").unwrap();
+    fs::write(local.join("notes.md"), "updated").unwrap();
+    harness
+        .state_mut()
+        .local_action(Action::Transfer(vec!["notes.md".into()]));
+    wait(&mut harness, "the FTPS conflict", |app| {
+        app.tab
+            .transfers
+            .queue()
+            .items
+            .iter()
+            .any(|item| matches!(item.state, State::Asking(_)))
+    });
+    harness.run_steps(4);
+    harness.get_by_label("Rename").click();
+    harness.run_steps(2);
+    harness.get_by_label("OK").click();
+    wait(&mut harness, "the numbered upload", |app| {
+        app.tab.remote.row("notes 2.md").is_some()
+    });
+    assert_eq!(
+        fs::read_to_string(served.join("notes.md")).unwrap(),
+        "# Notes\n"
+    );
+    assert_eq!(
+        fs::read_to_string(served.join("notes 1.md")).unwrap(),
+        "existing"
+    );
+    assert_eq!(
+        fs::read_to_string(served.join("notes 2.md")).unwrap(),
+        "updated"
+    );
 
     fs::create_dir(served.join("public_html/assets")).unwrap();
     fs::write(served.join("public_html/assets/main.css"), "body {}").unwrap();

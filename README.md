@@ -50,8 +50,13 @@ Site Manager to configure an endpoint and credentials.
 - Queue folders, set speed limits, retry failed transfers and resume where supported.
 - Set the default for existing files in **Transfer → If the target file exists**.
   With **Ask**, applying an answer to other files affects only the current
-  copy operation, including files in subfolders. Press Escape to cancel just
-  the transfer shown in the dialog.
+  copy operation, including files in subfolders. The checkbox keeps its last
+  state across all tabs until you quit. It starts unchecked on the next launch.
+  Press Escape to cancel just the transfer shown in the dialog.
+  **Overwrite if different size** compares byte counts. **Overwrite if
+  different size or source newer** also replaces a same-size target if the
+  source is newer. **Rename** keeps both copies by choosing the first free
+  numbered name, such as `report 1.txt` or `report 2.txt`.
 - Compare folders and search remote directories.
 - Edit a remote file locally and review the prompt to upload your changes.
 - Import sites from FileZilla or OpenSSH. Use passwords, SSH keys, an SSH agent

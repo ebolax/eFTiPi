@@ -1942,3 +1942,217 @@ fn master_password_unlocks_once_per_session() {
     assert!(h.state().vault.salt().is_none());
     assert!(!h.state().vault.locked());
 }
+
+#[test]
+fn eftipi_archive_round_trip() {
+    use crate::secrets::{Key, Passwords, SiteArchive};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.eftipi");
+    let first = Site {
+        id: "first".into(),
+        host: "archive.invalid".into(),
+        user: "user".into(),
+        remote_dir: "/one".into(),
+        ..Site::default()
+    };
+    let second = Site {
+        id: "second".into(),
+        name: "İkinci".into(),
+        remote_dir: "/two".into(),
+        local_dir: "/tmp/test".into(),
+        jump_host: "jump.invalid".into(),
+        ..first.clone()
+    };
+    let mut source = harness(true);
+    let app = source.state_mut();
+    app.sites = vec![first.clone(), second.clone()];
+    let mut passwords = Passwords::new();
+    passwords.insert(first.id.clone(), String::from("old-secret").into());
+    passwords.insert(second.id.clone(), String::from("second-secret").into());
+    app.vault.save(None, &app.sites, &passwords, None).unwrap();
+    app.prompt_export(path.clone());
+    source.run_steps(4);
+    source.event(egui::Event::Text("archive pass".into()));
+    source.key_press(egui::Key::Tab);
+    source.run_steps(3);
+    source.event(egui::Event::Text("archive pass".into()));
+    source.run_steps(2);
+    source.get_by_label("Export").click();
+    wait(&mut source, "site export", |app| app.master.is_none());
+    let data = fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    for private in ["archive.invalid", "second-secret", "archive pass"] {
+        assert!(!data.contains(private));
+    }
+    let archive = SiteArchive::read(&path).unwrap();
+    assert!(
+        archive
+            .open(&Key::derive("wrong", Some(archive.salt())).unwrap())
+            .is_err()
+    );
+    let mut damaged: serde_json::Value = serde_json::from_str(&data).unwrap();
+    damaged["ciphertext"] = "AAAA".into();
+    fs::write(&path, damaged.to_string()).unwrap();
+    let key = Key::derive("archive pass", Some(archive.salt())).unwrap();
+    assert!(SiteArchive::read(&path).unwrap().open(&key).is_err());
+    fs::write(&path, "invalid").unwrap();
+    assert!(SiteArchive::read(&path).is_err());
+
+    let paths = Paths {
+        config_dir: dir.path().into(),
+        data_dir: dir.path().into(),
+    };
+    let mut target = harness(true);
+    let app = target.state_mut();
+    app.paths = Some(paths.clone());
+    let local = Site {
+        name: "Local".into(),
+        ..first
+    };
+    app.sites = vec![local.clone()];
+    let mut saved = Passwords::new();
+    saved.insert(local.id.clone(), String::from("local-secret").into());
+    app.vault
+        .save(
+            Some(&paths),
+            &app.sites,
+            &saved,
+            Some(Key::derive("local pass", None).unwrap()),
+        )
+        .unwrap();
+    let salt = app.vault.salt();
+    let (again, secrets) = archive.open(&key).unwrap();
+    let blocked = dir.path().join("blocked");
+    fs::write(&blocked, "file").unwrap();
+    app.paths.as_mut().unwrap().config_dir = blocked;
+    assert!(app.merge_archive(again.clone(), secrets.clone()).is_err());
+    assert_eq!(app.sites, std::slice::from_ref(&local));
+    assert_eq!(config::load_sites(&paths).unwrap().sites, app.sites);
+    app.paths = Some(paths.clone());
+    app.prompt_import(archive);
+    target.run_steps(4);
+    target.event(egui::Event::Text("archive pass".into()));
+    target.run_steps(2);
+    target.get_by_label("Import").click();
+    wait(&mut target, "site import", |app| app.master.is_none());
+    let app = target.state_mut();
+    assert_eq!(app.sites, [local, second]);
+    app.merge_archive(again, secrets).unwrap();
+    assert_eq!(app.sites.len(), 2);
+    let disk = config::load_sites(&paths).unwrap();
+    assert_eq!(disk.sites, app.sites);
+    let mut vault = Vault::new(disk.security, None);
+    assert_eq!(vault.salt(), salt);
+    vault
+        .unlock(&disk.sites, Key::derive("local pass", salt).unwrap())
+        .unwrap();
+    let restored = vault.read(&disk.sites).unwrap();
+    assert!(restored["first"].as_str() == "local-secret");
+    assert!(restored["second"].as_str() == "second-secret");
+}
+
+#[test]
+fn site_manager_show_hide_and_copy_saved_secrets() {
+    use egui_kittest::kittest::NodeT;
+    let temp = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        config_dir: temp.path().into(),
+        data_dir: temp.path().into(),
+    };
+    let mut h = harness(true);
+    let app = h.state_mut();
+    let mut passwords = crate::secrets::Passwords::new();
+    for (name, protocol, logon) in [
+        ("Login", Protocol::Ftp, Logon::Normal),
+        ("SSH", Protocol::Sftp, Logon::KeyFile),
+        ("Storage", Protocol::S3, Logon::Normal),
+        ("Empty", Protocol::Ftp, Logon::Normal),
+    ] {
+        let site = Site {
+            id: name.into(),
+            encryption: FtpEncryption::Explicit,
+            name: name.into(),
+            protocol,
+            logon,
+            ..Default::default()
+        };
+        if name != "Empty" {
+            passwords.insert(site.id.clone(), format!("sample-{name}").into());
+        }
+        app.sites.push(site);
+    }
+    app.paths = Some(paths.clone());
+    let key = crate::secrets::Key::derive("test master", None).unwrap();
+    app.vault
+        .save(Some(&paths), &app.sites, &passwords, Some(key))
+        .unwrap();
+    app.vault = Vault::new(config::load_sites(&paths).unwrap().security, None);
+    let file = temp.path().join("sites.toml");
+    let before = fs::read(&file).unwrap();
+    app.open_site_manager(None);
+    h.run_steps(6);
+    assert!(h.state().vault.locked());
+    h.get_by_label("Copy password").click();
+    h.run_steps(4);
+    h.get_by_label("Cancel").click();
+    h.run_steps(4);
+    assert!(h.state().vault.locked());
+    h.get_by_label("Show password").click();
+    h.run_steps(4);
+    h.event(egui::Event::Text("test master".into()));
+    h.run_steps(2);
+    h.get_by_label("Unlock").click();
+    h.run_steps(3);
+    wait(&mut h, "unlock to reveal", |app| app.master.is_none());
+    h.run_steps(4);
+    h.get_by_label("Hide password").click();
+    h.run_steps(3);
+    for (name, label) in [
+        ("Login", "password"),
+        ("SSH", "passphrase"),
+        ("Storage", "secret key"),
+    ] {
+        h.get_by_label(&format!("{name}\nno host")).click();
+        h.run_steps(4);
+        h.get_by_label(&format!("Copy {label}")).click();
+        let mut copied = false;
+        for _ in 0..4 {
+            h.step();
+            copied |= h.output().platform_output.commands.iter().any(|c|
+                matches!(c, egui::OutputCommand::CopyText(text) if text == &format!("sample-{name}")));
+        }
+        assert!(copied, "copy failed for {name}");
+        h.get_by_label(&format!("Show {label}")).click();
+        h.run_steps(3);
+        assert!(h.query_by_label(&format!("Hide {label}")).is_some());
+        assert!(
+            h.query_all_by_role(egui::accesskit::Role::TextInput)
+                .any(|node| node.accesskit_node().value() == Some(format!("sample-{name}")))
+        );
+    }
+    h.get_by_label("Empty\nno host").click();
+    h.run_steps(4);
+    let check_disabled = |h: &Harness<'_, App>| {
+        for label in ["Show password", "Copy password"] {
+            assert!(h.get_by_label(label).accesskit_node().is_disabled());
+        }
+    };
+    check_disabled(&h);
+    h.get_by_label("Login\nno host").click();
+    h.run_steps(4);
+    h.get_by_label("Show password").click();
+    h.run_steps(4);
+    h.get_by_label("Close").click();
+    h.run_steps(3);
+    h.state_mut().open_site_manager(None);
+    h.run_steps(4);
+    assert!(h.query_by_label("Show password").is_some());
+    assert!(fs::read(&file).unwrap() == before);
+    h.get_by_label("Clear saved password").click();
+    h.run_steps(4);
+    check_disabled(&h);
+}

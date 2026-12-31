@@ -1,12 +1,15 @@
-//! Session-wide master password prompt. Only the derived key survives unlock.
+//! Master and export password prompts. Only the local vault key survives unlock.
 use super::{App, Then, theme};
-use crate::secrets::Key;
+use crate::secrets::{Key, SiteArchive};
 use egui::{Context, Ui};
+use std::path::PathBuf;
 use std::sync::mpsc;
 use zeroize::Zeroizing;
 
 enum Action {
     Unlock(Then),
+    Export(PathBuf),
+    Import(SiteArchive),
     Set,
     Disable,
 }
@@ -34,6 +37,8 @@ impl Prompt {
 
     fn show(&mut self, ctx: &Context, enabled: bool) -> (bool, bool) {
         let (title, button) = match self.action {
+            Action::Export(_) => ("Export sites", "Export"),
+            Action::Import(_) => ("Import sites", "Import"),
             Action::Unlock(_) => ("Enter master password", "Unlock"),
             Action::Set if enabled => ("Change master password", "Change"),
             Action::Set => ("Set master password", "Enable"),
@@ -52,8 +57,13 @@ impl Prompt {
             if matches!(self.action, Action::Disable) {
                 ui.label("Anyone with the app and sites.toml could recover your saved passwords.");
             } else {
-                let setting = matches!(self.action, Action::Set);
-                if setting {
+                let setting = matches!(self.action, Action::Set | Action::Export(_));
+                let archive = matches!(self.action, Action::Export(_) | Action::Import(_));
+                if matches!(self.action, Action::Export(_)) {
+                    ui.label("Choose a password to encrypt all sites and saved passwords. You will need it to import this file.");
+                } else if archive {
+                    ui.label("Enter the password used to export this file. Existing sites will be kept.");
+                } else if setting {
                     ui.label(
                         "Use a unique passphrase. Forgotten master passwords cannot be recovered.",
                     );
@@ -71,13 +81,18 @@ impl Prompt {
                     field.state.clear_undoer();
                     field.response
                 };
-                let field = password_field(ui, &mut self.password, "Master password");
+                let (hint, confirm) = if archive {
+                    ("Export password", "Confirm export password")
+                } else {
+                    ("Master password", "Confirm master password")
+                };
+                let field = password_field(ui, &mut self.password, hint);
                 if self.focus {
                     field.request_focus();
                     self.focus = false;
                 }
                 if setting {
-                    password_field(ui, &mut self.confirm, "Confirm master password");
+                    password_field(ui, &mut self.confirm, confirm);
                 }
                 submit = ui.input(|i| i.key_pressed(egui::Key::Enter));
             }
@@ -97,6 +112,14 @@ impl Prompt {
 impl App {
     pub(super) fn ask_master(&mut self, then: impl FnOnce(&mut App) + 'static) {
         self.master = Some(Prompt::new(Action::Unlock(Box::new(then))));
+    }
+
+    pub(super) fn prompt_export(&mut self, path: PathBuf) {
+        self.master = Some(Prompt::new(Action::Export(path)));
+    }
+
+    pub(super) fn prompt_import(&mut self, archive: SiteArchive) {
+        self.master = Some(Prompt::new(Action::Import(archive)));
     }
 
     fn edit_master(&mut self, action: Action) {
@@ -152,14 +175,17 @@ impl App {
                     Err(error) => prompt.error = Some(error),
                 }
             } else if prompt.password.trim().is_empty() {
-                prompt.error = Some("Enter a master password.".into());
-            } else if matches!(prompt.action, Action::Set) && prompt.password != prompt.confirm {
+                prompt.error = Some("Enter a password.".into());
+            } else if matches!(prompt.action, Action::Set | Action::Export(_))
+                && prompt.password != prompt.confirm
+            {
                 prompt.error = Some("Passwords do not match.".into());
             } else {
                 let password = std::mem::take(&mut prompt.password);
                 prompt.confirm = Zeroizing::default();
                 let salt = match prompt.action {
                     Action::Unlock(_) => self.vault.salt(),
+                    Action::Import(ref archive) => Some(archive.salt()),
                     _ => None,
                 };
                 let (tx, rx) = mpsc::channel();
@@ -180,7 +206,20 @@ impl App {
                 Err(mpsc::TryRecvError::Disconnected) => Err("Password operation failed.".into()),
                 Ok(result) => result,
             };
-            match result.and_then(|key| match prompt.action {
+            match result.and_then(|key| match &prompt.action {
+                Action::Export(path) => {
+                    let passwords = self.vault.read(&self.sites)?;
+                    SiteArchive::write(path, &self.sites, &passwords, &key)?;
+                    self.dialog = Some(super::Dialog::Message(format!(
+                        "Exported {} sites.",
+                        self.sites.len()
+                    )));
+                    Ok(())
+                }
+                Action::Import(archive) => {
+                    let (sites, passwords) = archive.open(&key)?;
+                    self.merge_archive(sites, passwords)
+                }
                 Action::Unlock(_) => self.vault.unlock(&self.sites, key),
                 Action::Set => self.rekey(key),
                 Action::Disable => unreachable!(),

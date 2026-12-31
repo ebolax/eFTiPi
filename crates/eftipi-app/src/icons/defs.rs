@@ -324,6 +324,14 @@ pub fn def(icon: Icon) -> Def {
             "trash",
             r#"<path d="M2.25 4.25h11.5M6.25 4.25V2.75h3.5v1.5" stroke="$A"/><path d="M3.75 4.25l.7 8.6a1.25 1.25 0 0 0 1.25 1.15h4.6a1.25 1.25 0 0 0 1.25-1.15l.7-8.6" stroke="$A" fill="$A" fill-opacity=".15"/><path d="M6.6 7v4M9.4 7v4" stroke="$A"/>"#,
         ),
+        Icon::Eye => mono(
+            "eye",
+            r#"<path d="M1.5 8Q8 -2 14.5 8Q8 18 1.5 8Z" stroke="$A"/><circle cx="8" cy="8" r="2" stroke="$A"/>"#,
+        ),
+        Icon::EyeOff => mono(
+            "eye-off",
+            r#"<path d="M2 2L14 14M4 5Q2.5 6 1.5 8Q5 13.5 10 12.5M7 3.2Q11 2.5 14.5 8L13 10" stroke="$A"/>"#,
+        ),
         Icon::Copy => mono(
             "copy",
             r#"<rect x="5.25" y="5.25" width="8.5" height="8.5" rx="1.5" stroke="$A" fill="$A" fill-opacity=".15"/><path d="M10.75 5V3.75a1.5 1.5 0 0 0-1.5-1.5h-5.5a1.5 1.5 0 0 0-1.5 1.5v5.5a1.5 1.5 0 0 0 1.5 1.5H5" stroke="$A"/>"#,

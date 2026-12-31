@@ -17,6 +17,8 @@ use zeroize::Zeroizing;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Save,
+    ShowSecret,
+    CopySecret,
     Connect(usize),
     Close,
     Quit,
@@ -30,23 +32,66 @@ struct SecretEdit {
     changed: bool,
 }
 
+// The read-only preview never becomes a pending password edit.
+#[derive(Default)]
+struct SecretPreview {
+    shown: Option<(String, Zeroizing<String>)>,
+    request: Option<Outcome>,
+}
+
 impl SecretEdit {
-    fn ui(&mut self, ui: &mut Ui, id: &str, hint: &str) -> bool {
+    fn ui(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        hint: &str,
+        label: &str,
+        preview: &mut SecretPreview,
+    ) -> bool {
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             let pending = self.source.is_some() && self.value.is_empty();
-            let mut field = egui::TextEdit::singleline(&mut *self.value)
-                .id_salt(id)
-                .password(true)
-                .desired_width(220.0)
-                .hint_text(if pending {
-                    "Unchanged unless edited"
-                } else {
-                    hint
-                })
-                .show(ui);
+            let visible = preview.shown.is_some();
+            let mut revealed;
+            let mut field = if let Some((_, value)) = &preview.shown {
+                revealed = value.as_str();
+                egui::TextEdit::singleline(&mut revealed).id_salt(("preview", id))
+            } else {
+                egui::TextEdit::singleline(&mut *self.value)
+                    .id_salt(id)
+                    .password(true)
+                    .hint_text(if pending {
+                        "Unchanged unless edited"
+                    } else {
+                        hint
+                    })
+            }
+            .desired_width(190.0)
+            .show(ui);
             field.state.clear_undoer();
+            let button = |ui: &mut Ui, icon, action: &str| {
+                let text = format!("{action} {label}");
+                let response = ui
+                    .add_enabled_ui(pending, |ui| icons::icon_button(ui, icon, &text))
+                    .inner;
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), &text)
+                });
+                response.clicked()
+            };
+            if visible {
+                if button(ui, Icon::EyeOff, "Hide") {
+                    preview.shown = None;
+                }
+            } else if button(ui, Icon::Eye, "Show") {
+                preview.request = Some(Outcome::ShowSecret);
+            }
+            if button(ui, Icon::Copy, "Copy") {
+                preview.request = Some(Outcome::CopySecret);
+            }
             let clear = pending && ui.button("Clear saved password").clicked();
-            if clear || field.response.changed() {
+            if clear || (!visible && field.response.changed()) {
+                preview.shown = None;
                 self.changed = true;
                 if self.value.is_empty() {
                     self.source = None;
@@ -63,6 +108,8 @@ pub struct SiteManager {
     pub sites: Vec<Site>,
     selected: Option<usize>,
     secrets: HashMap<String, SecretEdit>,
+    preview: SecretPreview,
+    pub sources_checked: bool,
     /// Whether a key file is a security key's, by path.
     key_kinds: HashMap<String, KeyKind>,
     pub error: Option<String>,
@@ -106,6 +153,8 @@ impl SiteManager {
             sites,
             selected,
             secrets,
+            preview: SecretPreview::default(),
+            sources_checked: false,
             key_kinds,
             error: None,
             drafts: Default::default(),
@@ -126,10 +175,42 @@ impl SiteManager {
                 .all(|site| !self.secrets.get(&site.id).is_some_and(|edit| edit.changed))
     }
 
-    pub fn committed(&mut self, sites: &[Site]) {
+    pub fn check_sources(&mut self, saved: &Passwords) {
+        for edit in self.secrets.values_mut() {
+            if let Some(id) = &edit.source
+                && saved.get(id).is_none_or(|v| v.is_empty())
+            {
+                edit.source = None;
+            }
+        }
+        self.sources_checked = true;
+    }
+
+    pub fn access_secret(&mut self, action: Outcome, mut saved: Passwords, ctx: &egui::Context) {
+        self.check_sources(&saved);
+        let Some(site) = self.selected.and_then(|i| self.sites.get(i)) else {
+            return;
+        };
+        let Some(value) = self
+            .secrets
+            .get(&site.id)
+            .and_then(|edit| edit.source.as_ref())
+            .and_then(|id| saved.remove(id))
+        else {
+            return;
+        };
+        if action == Outcome::CopySecret {
+            ctx.copy_text(value.to_string());
+        } else {
+            self.preview.shown = Some((site.id.clone(), value));
+        }
+    }
+
+    pub fn committed(&mut self, sites: &[Site], saved: &Passwords) {
         for site in sites {
             let edit = self.secrets.entry(site.id.clone()).or_default();
-            edit.source = Some(site.id.clone());
+            edit.source = saved.contains_key(&site.id).then(|| site.id.clone());
+            edit.value = Zeroizing::default();
             edit.changed = false;
         }
         self.saved = true;
@@ -138,6 +219,7 @@ impl SiteManager {
     }
 
     pub fn add_imports(&mut self, sites: &[Site]) {
+        self.sources_checked = false;
         for site in sites {
             self.secrets.insert(
                 site.id.clone(),
@@ -166,6 +248,9 @@ impl SiteManager {
     }
 
     pub fn ui(&mut self, ctx: &egui::Context) -> Option<Outcome> {
+        if !ctx.input(|i| i.focused) {
+            self.preview.shown = None;
+        }
         if ctx.input(|i| i.viewport().close_requested()) {
             self.editing = None;
             return Some(Outcome::Quit);
@@ -216,6 +301,7 @@ impl SiteManager {
             outcome = Some(Outcome::Close);
         }
         if self.selected != previous || self.sites.len() != count {
+            self.preview.shown = None;
             outcome.get_or_insert(Outcome::Save);
         }
         if let Some(id) = self.editing
@@ -433,13 +519,25 @@ impl SiteManager {
                 ui.ctx().request_repaint();
             }
         });
-        connect.map(Outcome::Connect).or(outcome)
+        connect
+            .map(Outcome::Connect)
+            .or(outcome)
+            .or(self.preview.request.take())
     }
 
     fn form(&mut self, ui: &mut Ui, index: usize) -> bool {
         let mut password_changed = false;
         let id = self.sites[index].id.clone();
+        if self
+            .preview
+            .shown
+            .as_ref()
+            .is_some_and(|(shown, _)| shown != &id)
+        {
+            self.preview.shown = None;
+        }
         let logon = self.sites[index].logon;
+        let protocol = self.sites[index].protocol;
         let key_kind = (logon == Logon::KeyFile).then(|| {
             let path = self.sites[index].key_file.clone();
             *self
@@ -581,10 +679,13 @@ impl SiteManager {
                     ui.end_row();
                 }
 
+                if logon != site.logon || protocol != site.protocol {
+                    self.preview.shown = None;
+                }
                 match site.logon {
                     Logon::Normal => {
                         ui.label(if s3 { "Secret key:" } else { "Password:" });
-                        password_changed = secret.ui(ui, &id, "");
+                        password_changed = secret.ui(ui, &id, "", if s3 { "secret key" } else { "password" }, &mut self.preview);
                         ui.end_row();
                     }
                     Logon::KeyFile => {
@@ -644,7 +745,7 @@ impl SiteManager {
                         } else {
                             "if the key file has one"
                         };
-                        password_changed = secret.ui(ui, &id, hint);
+                        password_changed = secret.ui(ui, &id, hint, "passphrase", &mut self.preview);
                         ui.end_row();
                     }
                     Logon::Agent => {

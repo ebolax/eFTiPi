@@ -2,7 +2,7 @@
 //! (`sites.toml`; passwords and passphrases are encrypted).
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use eftipi_remote::{FtpEncryption, Protocol};
 use serde::{Deserialize, Serialize};
@@ -303,7 +303,6 @@ pub fn save_sites(
     sites: &[Site],
     security: &crate::secrets::Security,
 ) -> Result<(), String> {
-    use std::io::Write;
     #[derive(Serialize)]
     struct Output<'a> {
         security: &'a crate::secrets::Security,
@@ -314,15 +313,18 @@ pub fn save_sites(
         site: sites,
     })
     .map_err(|_| "Could not serialize sites.toml.")?;
-    let write = || -> std::io::Result<()> {
-        fs::create_dir_all(&paths.config_dir)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(&paths.config_dir)?;
-        tmp.write_all(text.as_bytes())?;
-        tmp.as_file().sync_all()?;
-        tmp.persist(paths.sites_file())?;
-        Ok(())
-    };
-    write().map_err(|e| format!("Could not save sites.toml: {e}"))
+    fs::create_dir_all(&paths.config_dir)
+        .and_then(|_| write_private(&paths.sites_file(), text.as_bytes()))
+        .map_err(|e| format!("Could not save sites.toml: {e}"))
+}
+
+pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(())
 }
 
 #[cfg(test)]

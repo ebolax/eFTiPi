@@ -1093,6 +1093,8 @@ impl App {
                 CloseSettings => self.settings_open = false,
                 _ if self.settings_open => continue,
                 SiteManager => self.open_site_manager(None),
+                ImportEftipi => self.import_eftipi(),
+                ExportSites => self.export_sites(),
                 ImportFileZilla => self.import_sites(false, false),
                 ChooseFileZilla => self.import_sites(false, true),
                 ImportSsh => self.import_sites(true, false),
@@ -1160,6 +1162,78 @@ impl App {
         if let Some(attempt) = self.tab.attempt.clone() {
             self.connect(ctx, attempt);
         }
+    }
+
+    fn export_sites(&mut self) {
+        if self.sites.is_empty() {
+            self.dialog = Some(Dialog::Message(
+                "There are no saved sites to export.".into(),
+            ));
+            return;
+        }
+        if self.vault.locked() {
+            self.ask_master(App::export_sites);
+            return;
+        }
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Export sites")
+            .set_file_name("eFTiPi Sites.eftipi")
+            .add_filter("eFTiPi sites", &["eftipi"])
+            .save_file()
+        {
+            self.prompt_export(path);
+        }
+    }
+
+    fn import_eftipi(&mut self) {
+        if self.vault.locked() {
+            self.ask_master(App::import_eftipi);
+            return;
+        }
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Import from eFTiPi file")
+            .add_filter("eFTiPi sites", &["eftipi"])
+            .pick_file()
+        {
+            match crate::secrets::SiteArchive::read(&path) {
+                Ok(archive) => self.prompt_import(archive),
+                Err(error) => self.dialog = Some(Dialog::Message(error)),
+            }
+        }
+    }
+
+    fn merge_archive(
+        &mut self,
+        incoming: Vec<Site>,
+        mut secrets: crate::secrets::Passwords,
+    ) -> Result<(), String> {
+        let mut passwords = self.vault.read(&self.sites)?;
+        let mut sites = self.sites.clone();
+        let total = incoming.len();
+        for site in incoming {
+            // Different profiles can share a server, username and port.
+            if sites.iter().any(|s| s.id == site.id) {
+                continue;
+            }
+            if let Some(password) = secrets.remove(&site.id) {
+                passwords.insert(site.id.clone(), password);
+            }
+            sites.push(site);
+        }
+        let added = sites.len() - self.sites.len();
+        if added > 0 {
+            let paths = self
+                .paths
+                .as_ref()
+                .ok_or("Cannot save imported sites without a configuration directory.")?;
+            self.vault.save(Some(paths), &sites, &passwords, None)?;
+            self.sites = sites;
+        }
+        self.dialog = Some(Dialog::Message(format!(
+            "Imported {added} of {total} sites. Skipped {} existing sites.",
+            total - added
+        )));
+        Ok(())
     }
 
     /// Adds the sites of FileZilla (`ssh` false) or of `~/.ssh/config`;
@@ -2991,9 +3065,26 @@ impl App {
             }
             return;
         }
+        if !manager.sources_checked && !self.vault.locked() {
+            match self.vault.read(&self.sites) {
+                Ok(saved) => manager.check_sources(&saved),
+                Err(error) => {
+                    manager.sources_checked = true;
+                    self.dialog = Some(Dialog::Message(error));
+                }
+            }
+        }
         let Some(action) = manager.ui(ctx) else {
             return;
         };
+        if matches!(action, Outcome::ShowSecret | Outcome::CopySecret) {
+            if self.vault.locked() {
+                self.ask_master(move |app| app.access_site_secret(action));
+            } else {
+                self.access_site_secret(action);
+            }
+            return;
+        }
         let changed = !manager.unchanged(&self.sites);
         if self.vault.locked() && (changed || matches!(action, Outcome::Connect(_))) {
             if changed {
@@ -3013,6 +3104,16 @@ impl App {
         }
     }
 
+    fn access_site_secret(&mut self, action: site_manager::Outcome) {
+        if let Some(manager) = &mut self.site_manager {
+            match self.vault.read(&self.sites) {
+                Ok(saved) => manager.access_secret(action, saved, &self.ctx),
+                Err(error) => self.dialog = Some(Dialog::Message(error)),
+            }
+            self.ctx.request_repaint();
+        }
+    }
+
     fn save_manager(&mut self, action: site_manager::Outcome) {
         use site_manager::Outcome;
         let Some(manager) = &mut self.site_manager else {
@@ -3021,19 +3122,17 @@ impl App {
         if !manager.unchanged(&self.sites) {
             let sites: Vec<_> = manager.ready_sites().cloned().collect();
             let result = self.vault.read(&self.sites).and_then(|saved| {
-                self.vault.save(
-                    self.paths.as_ref(),
-                    &sites,
-                    &manager.passwords(&saved),
-                    None,
-                )
+                let passwords = manager.passwords(&saved);
+                self.vault
+                    .save(self.paths.as_ref(), &sites, &passwords, None)?;
+                manager.committed(&sites, &passwords);
+                Ok(())
             });
             if let Err(error) = result {
                 manager.error = Some(error);
                 self.ctx.request_repaint();
                 return;
             }
-            manager.committed(&sites);
             self.sites = sites;
         }
         manager.error = None;

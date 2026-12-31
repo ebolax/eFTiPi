@@ -45,6 +45,24 @@ on the toolbar and choose the site.
 Use **File → Import sites** to import FileZilla sites or OpenSSH entries
 from `~/.ssh/config`.
 
+### Move sites between Macs
+
+Choose **File → Export sites…**, save the `.eftipi` file and create an export
+password. The file encrypts all saved sites and their saved credentials.
+Keep the password separately. You will need it to open the file, even if
+you use a master password.
+
+On the other Mac, choose **File → Import sites → Import from eFTiPi file…**
+and enter the export password. eFTiPi adds new sites in order and keeps
+existing sites and their passwords unchanged. It recognizes a site by its
+saved ID, so separate profiles for the same server can coexist. Imported
+passwords use the destination Mac’s eFTiPi protection settings.
+
+Key files and AWS profiles stay on the original Mac. Check their paths and
+any local folders after importing.
+
+### Manage saved sites
+
 - **New site** adds a draft at the top of the list. Edit any field to save
   it. You can fill in the host later, before connecting. Closing the window
   discards untouched drafts.
@@ -211,6 +229,12 @@ passwords. Anyone with the app and the file can recover them.
   login still asks for its own password.
 - Use **Change master password…** to replace the passphrase. Turning off
   protection re-encrypts the saved passwords with the built-in key.
+- In **Site Manager**, click the eye to show or hide a saved password, SSH
+  passphrase or S3 secret key. Use the copy button beside it to copy the
+  value without revealing it. If the vault is locked, enter your master
+  password first. Once unlocked, both buttons are disabled for empty entries.
+  Switching sites, closing Site Manager or leaving the app hides the value.
+  Hiding it does not clear the clipboard.
 - In **Site Manager**, enter a replacement password or choose **Clear saved
   password**. Leaving the field untouched preserves it.
 

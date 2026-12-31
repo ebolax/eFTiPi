@@ -204,6 +204,84 @@ impl Vault {
     }
 }
 
+// Portable files use a fresh passphrase and authenticate the entire site list.
+// Keep the format separate from the local sites.toml password envelope.
+#[derive(Serialize, Deserialize)]
+pub struct SiteArchive {
+    eftipi_sites: u8,
+    salt: Salt,
+    nonce: [u8; 24],
+    ciphertext: String,
+}
+
+impl SiteArchive {
+    const AAD: &'static [u8] = b"eftipi-site-export-v1";
+
+    pub fn write(
+        path: &std::path::Path,
+        sites: &[Site],
+        passwords: &Passwords,
+        key: &Key,
+    ) -> Result<(), String> {
+        let salt = key.salt.ok_or("An export password is required.")?;
+        let nonce = random()?;
+        let bytes = Zeroizing::new(
+            serde_json::to_vec(&(sites, passwords)).map_err(|_| "Could not encode sites.")?,
+        );
+        let encrypted = key
+            .cipher()
+            .encrypt(
+                (&nonce).into(),
+                Payload {
+                    msg: &bytes,
+                    aad: Self::AAD,
+                },
+            )
+            .map_err(|_| "Could not encrypt sites.")?;
+        let archive = Self {
+            eftipi_sites: 1,
+            salt,
+            nonce,
+            ciphertext: STANDARD.encode(encrypted),
+        };
+        let data = serde_json::to_vec(&archive).map_err(|_| "Could not encode the export file.")?;
+        config::write_private(path, &data).map_err(|e| format!("Could not export sites: {e}"))
+    }
+
+    pub fn read(path: &std::path::Path) -> Result<Self, String> {
+        let data =
+            std::fs::read(path).map_err(|e| format!("Could not read the export file: {e}"))?;
+        let archive: Self =
+            serde_json::from_slice(&data).map_err(|_| "Invalid eFTiPi sites file.")?;
+        if archive.eftipi_sites != 1 {
+            return Err("Unsupported eFTiPi sites file version.".into());
+        }
+        Ok(archive)
+    }
+
+    pub fn salt(&self) -> Salt {
+        self.salt
+    }
+
+    pub fn open(&self, key: &Key) -> Result<(Vec<Site>, Passwords), String> {
+        let encrypted = STANDARD
+            .decode(&self.ciphertext)
+            .map_err(|_| "Invalid eFTiPi sites file.")?;
+        let bytes = Zeroizing::new(
+            key.cipher()
+                .decrypt(
+                    (&self.nonce).into(),
+                    Payload {
+                        msg: &encrypted,
+                        aad: Self::AAD,
+                    },
+                )
+                .map_err(|_| "Incorrect export password or damaged file.")?,
+        );
+        serde_json::from_slice(&bytes).map_err(|_| "Invalid eFTiPi site data.".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

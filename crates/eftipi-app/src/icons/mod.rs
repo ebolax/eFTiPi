@@ -44,7 +44,7 @@ icons! {
     // status
     Error, Warning, Info, Success, Lock, Command,
     // generic ui
-    Refresh, Filter, Edit, Trash, Copy, Log, Close, ChevronDown, Plus, Sun,
+    Refresh, Filter, Edit, Trash, Copy, Eye, EyeOff, Log, Close, ChevronDown, Plus, Sun,
     Moon, Quit, Compare, Sync, Bookmark, Search, Import, External,
 }
 

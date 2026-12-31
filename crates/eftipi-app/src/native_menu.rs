@@ -11,6 +11,8 @@ pub enum Action {
     Settings,
     Quit,
     SiteManager,
+    ImportEftipi,
+    ExportSites,
     ImportFileZilla,
     ChooseFileZilla,
     ImportSsh,
@@ -187,9 +189,12 @@ impl Menus {
         file.removeAllItems();
         add(file, "Site Manager…", "", SiteManager);
         let import = submenu(file, "Import sites");
+        add(&import, "Import from eFTiPi file…", "", ImportEftipi);
+        separator(&import);
         add(&import, "From FileZilla", "", ImportFileZilla);
         add(&import, "From a FileZilla file…", "", ChooseFileZilla);
         add(&import, "From ~/.ssh/config", "", ImportSsh);
+        add(file, "Export sites…", "", ExportSites);
         add(file, "New tab", "t", NewTab);
         if state.settings {
             add(file, "Close Settings", "w", CloseSettings);

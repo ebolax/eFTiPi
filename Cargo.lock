@@ -1772,7 +1772,7 @@ dependencies = [
 
 [[package]]
 name = "eftipi-app"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1798,7 +1798,7 @@ dependencies = [
 
 [[package]]
 name = "eftipi-remote"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "aes",
  "async-trait",

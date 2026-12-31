@@ -588,6 +588,66 @@ fn site_manager_remembers_sizes() {
 }
 
 #[test]
+fn directory_change_scrolls_to_top() {
+    let mut harness = harness(true);
+    let rows = |prefix: &str, is_dir| {
+        (0..80)
+            .map(|i| Row {
+                name: format!("{prefix}-{i:02}"),
+                is_dir,
+                symlink: false,
+                size: 0,
+                modified: None,
+                permissions: None,
+                owner: String::new(),
+            })
+            .collect()
+    };
+    for side in [Side::Local, Side::Remote] {
+        let prefix = if side == Side::Local {
+            "local"
+        } else {
+            "remote"
+        };
+        let show_listing = |h: &mut Harness<'_, App>, path: String, dirs| {
+            let tab = &mut h.state_mut().tab;
+            let pane = match side {
+                Side::Local => &mut tab.local,
+                Side::Remote => &mut tab.remote,
+            };
+            pane.set_listing(path, rows(prefix, dirs));
+        };
+        let first = format!("{prefix}-00");
+        let last = format!("{prefix}-79");
+        show_listing(&mut harness, "/parent".into(), true);
+        harness.run_steps(4);
+        let start = harness.get_by_label(&first).rect().center();
+        let scroll_down = |harness: &mut Harness<'_, App>| {
+            harness.hover_at(start);
+            harness.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                phase: egui::TouchPhase::Move,
+                delta: egui::vec2(0.0, -2000.0),
+                modifiers: egui::Modifiers::NONE,
+            });
+            harness.run_steps(20);
+            assert!(harness.query_by_label(&last).is_some());
+        };
+        scroll_down(&mut harness);
+        show_listing(&mut harness, "/parent".into(), true);
+        harness.run_steps(3);
+        assert!(harness.query_by_label(&last).is_some());
+        show_listing(&mut harness, format!("/parent/{last}"), false);
+        harness.run_steps(3);
+        assert_eq!(harness.get_by_label(&first).rect().center().y, start.y);
+        scroll_down(&mut harness);
+        show_listing(&mut harness, "/parent".into(), true);
+        harness.run_steps(3);
+        assert_eq!(harness.get_by_label(&first).rect().center().y, start.y);
+    }
+}
+
+#[test]
 fn file_columns_remember_widths() {
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let setup = || {

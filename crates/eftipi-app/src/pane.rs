@@ -72,6 +72,11 @@ pub enum Action {
     Edit(String),
 }
 
+enum ScrollTarget {
+    Top,
+    Entry(usize),
+}
+
 pub struct Pane {
     pub side: Side,
     /// The directory shown, as text: a local path or a remote one.
@@ -92,8 +97,7 @@ pub struct Pane {
     pub marks: HashMap<String, Mark>,
     /// Whether keys act on this pane.
     pub focused: bool,
-    /// The row to scroll to, after moving with keys.
-    scroll_to: Option<usize>,
+    scroll_to: Option<ScrollTarget>,
     /// What's been typed to find an entry, and when.
     typed: String,
     typed_at: f64,
@@ -131,6 +135,7 @@ impl Pane {
             self.selected.clear();
             self.anchor = None;
             self.filter.clear();
+            self.scroll_to = Some(ScrollTarget::Top);
         } else {
             self.selected
                 .retain(|name| rows.iter().any(|r| &r.name == name));
@@ -153,7 +158,7 @@ impl Pane {
             self.selected.clear();
             self.selected.insert(name.to_owned());
             self.anchor = Some(position);
-            self.scroll_to = Some(position);
+            self.scroll_to = Some(ScrollTarget::Entry(position));
         }
     }
 
@@ -221,7 +226,7 @@ impl Pane {
                 self.selected.insert(self.rows[visible[to]].name.clone());
                 self.anchor = Some(to);
             }
-            self.scroll_to = Some(to);
+            self.scroll_to = Some(ScrollTarget::Entry(to));
         }
         let typed: String = typed.chars().filter(|c| !c.is_control()).collect();
         if !typed.is_empty() && !command {
@@ -519,9 +524,12 @@ impl Pane {
             .auto_shrink(false)
             .sense(Sense::click_and_drag())
             .cell_layout(Layout::left_to_right(Align::Center));
-        if let Some(position) = self.scroll_to.take() {
-            table = table.scroll_to_row(position + 1, None);
-        }
+        table = match self.scroll_to.take() {
+            Some(ScrollTarget::Top) => table.vertical_scroll_offset(0.0),
+            // Row zero is the parent directory.
+            Some(ScrollTarget::Entry(position)) => table.scroll_to_row(position + 1, None),
+            None => table,
+        };
         for &width in &widths {
             table = table.column(Column::exact(width));
         }

@@ -213,12 +213,6 @@ impl App {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
-
-    /// Whether files of the shown tab are being edited, to look at them
-    /// again shortly.
-    pub(super) fn editing(&self) -> bool {
-        !self.tab.edits.is_empty()
-    }
 }
 
 /// Removes the copies of edited files left by this run.

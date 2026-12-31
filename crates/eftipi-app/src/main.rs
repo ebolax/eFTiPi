@@ -81,7 +81,6 @@ fn run(
         options,
         Box::new(move |cc| {
             set_unbundled_icon();
-            native_menu::install(&cc.egui_ctx);
             started.store(true, Ordering::SeqCst);
             Ok(Box::new(app::App::new(cc, paths)))
         }),

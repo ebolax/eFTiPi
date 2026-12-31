@@ -2,6 +2,7 @@
 //! process. With `EFTIPI_SCREENSHOTS=<dir>` they are rendered (wgpu)
 //! and saved as PNGs there; without, they run headless as UI tests.
 
+use crate::native_menu::{Action as MenuAction, request};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -914,14 +915,7 @@ fn settings_theme_from_application_menu() {
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut harness = harness(true);
     harness.run_steps(3);
-    harness.get_by_label("View").click();
-    harness.run_steps(3);
-    assert!(harness.query_by_label("Equalize pane widths").is_some());
-    assert!(harness.query_by_label("Follow the system").is_none());
-    harness.key_press(egui::Key::Escape);
-    harness.run_steps(2);
-
-    crate::native_menu::request_settings(&harness.ctx);
+    request(&harness.ctx, MenuAction::Settings);
     save(&mut harness, "settings");
     for (label, pref) in [
         ("Light", ThemePref::Light),
@@ -941,7 +935,7 @@ fn settings_theme_from_application_menu() {
     let restored: Settings = eframe::get_value(&saved, "settings").unwrap();
     assert_eq!(restored.theme, ThemePref::Dark);
 
-    crate::native_menu::request_settings(&harness.ctx);
+    request(&harness.ctx, MenuAction::Settings);
     harness.run_steps(3);
     assert!(harness.state().settings_open);
     harness.key_press(egui::Key::Escape);
@@ -953,14 +947,7 @@ fn settings_theme_from_application_menu() {
 fn settings_speed_limits() {
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut h = harness(true);
-    h.get_by_label("Transfer").click();
-    h.run_steps(3);
-    assert!(h.query_by_label("Retry failed transfers").is_some());
-    assert!(h.query_by_label("Downloads").is_none());
-    assert!(h.query_by_label("Uploads").is_none());
-    h.key_press(egui::Key::Escape);
-    h.run_steps(2);
-    crate::native_menu::request_settings(&h.ctx);
+    request(&h.ctx, MenuAction::Settings);
     h.run_steps(5);
     assert!(h.query_by_label("Speed limits").is_some());
     let set_limit = |h: &mut Harness<'_, App>, label: &str, value: &str| {
@@ -1014,7 +1001,7 @@ fn settings_font_size_updates_all_panels() {
         .map(|label| h.get_by_label(label).rect().width())
     };
     let normal = widths(&h);
-    crate::native_menu::request_settings(&h.ctx);
+    request(&h.ctx, MenuAction::Settings);
     h.run_steps(5);
     h.get_by_value("13.5 pt (default)").click();
     save(&mut h, "font-options");
@@ -1108,7 +1095,7 @@ fn settings_row_height_updates_all_panels() {
         }
     };
     check_rows(&harness, 21.5);
-    crate::native_menu::request_settings(&harness.ctx);
+    request(&harness.ctx, MenuAction::Settings);
     harness.run_steps(4);
     harness.get_by_value("21.5 pt (default)").click();
     save(&mut harness, "row-height");
@@ -1448,9 +1435,7 @@ fn equalize_pane_widths() {
     let divider = panel(&harness.ctx).right_center();
     drag(&mut harness, divider, divider + egui::vec2(80.0, 0.0));
     assert_eq!(panel(&harness.ctx).width(), 490.0);
-    harness.get_by_label("View").click();
-    harness.run_steps(2);
-    harness.get_by_label("Equalize pane widths").click();
+    request(&harness.ctx, MenuAction::Equalize);
     harness.run_steps(3);
     assert_eq!(panel(&harness.ctx).width(), 410.0);
 }
@@ -1459,9 +1444,7 @@ fn equalize_pane_widths() {
 fn transfer_menu_sets_default_conflict_policy() {
     let mut h = harness(true);
     assert!(h.query_by_label("If the file exists").is_none());
-    h.get_by_label("Transfer").click();
-    h.run_steps(3);
-    h.get_by_label("Rename").click();
+    request(&h.ctx, MenuAction::Policy(Exists::Rename));
     h.run_steps(3);
     assert_eq!(h.state().tab.transfers.queue().policy, Exists::Rename);
     let mut saved = SavedMemory(None);
@@ -1515,13 +1498,7 @@ fn saved_sites_are_on_the_toolbar_only() {
         ..Site::default()
     });
     h.run_steps(4);
-    h.get_by_label("File").click();
-    h.run_steps(3);
-    assert!(h.query_by_label("Site Manager…").is_some());
     assert!(h.query_by_label("Test server").is_none());
-    h.key_press(egui::Key::Escape);
-    h.run_steps(3);
-
     let arrow = h.get_by_label("Site Manager").rect().right_center() + egui::vec2(14.0, 0.0);
     h.hover_at(arrow);
     h.drag_at(arrow);
@@ -1531,26 +1508,60 @@ fn saved_sites_are_on_the_toolbar_only() {
 }
 
 #[test]
-fn hovering_another_menu_switches_to_it() {
-    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut harness = harness(true);
-    harness.get_by_label("File").click();
-    harness.run_steps(2);
-    assert!(harness.query_by_label("Site Manager…").is_some());
-    harness.get_by_label("Transfer").hover();
-    harness.run_steps(3);
-    assert!(
-        harness
-            .query_by_label("If the target file exists:")
-            .is_some()
-    );
-    assert!(harness.query_by_label("Site Manager…").is_none());
-    // Without a menu open, hovering opens nothing.
-    harness.key_press(egui::Key::Escape);
-    harness.run_steps(2);
-    harness.get_by_label("View").hover();
-    harness.run_steps(3);
-    assert!(harness.query_by_label("Message log").is_none());
+fn native_menu_replaces_window_menu() {
+    let mut h = harness(true);
+    h.run_steps(3);
+    for label in ["File", "Transfer", "Bookmarks", "View"] {
+        assert!(h.query_by_label(label).is_none());
+    }
+    let toolbar =
+        egui::containers::panel::PanelState::load(&h.ctx, egui::Id::new("toolbar")).unwrap();
+    assert_eq!(toolbar.outer_rect.top(), h.ctx.content_rect().top());
+    request(&h.ctx, MenuAction::NewTab);
+    h.run_steps(3);
+    assert_eq!(h.state().tabs.len(), 2);
+    request(&h.ctx, MenuAction::Settings);
+    h.run_steps(3);
+    request(&h.ctx, MenuAction::CloseSettings);
+    h.run_steps(3);
+    assert!(!h.state().settings_open);
+    assert_eq!(h.state().tabs.len(), 2);
+    request(&h.ctx, MenuAction::CloseTab);
+    h.run_steps(3);
+    assert_eq!(h.state().tabs.len(), 1);
+}
+
+#[test]
+fn native_menu_tracks_bookmarks_and_view_settings() {
+    let mut h = harness(true);
+    h.state_mut().bookmarks = vec![
+        config::Bookmark {
+            name: "Private".into(),
+            site: "other".into(),
+            ..Default::default()
+        },
+        config::Bookmark {
+            name: "Shared".into(),
+            ..Default::default()
+        },
+    ];
+    let initial = h.state().menu_state(&h.ctx);
+    assert_eq!(initial.bookmarks, vec![(1, "Shared".into())]);
+    request(&h.ctx, MenuAction::Remove(1));
+    request(&h.ctx, MenuAction::MessageLog);
+    request(&h.ctx, MenuAction::Compare);
+    h.run_steps(3);
+    let updated = h.state().menu_state(&h.ctx);
+    assert!(updated.bookmarks.is_empty());
+    assert_eq!(h.state().bookmarks[0].name, "Private");
+    assert_ne!(updated.log, initial.log);
+    assert_ne!(updated.compare, initial.compare);
+    request(&h.ctx, MenuAction::SiteManager);
+    h.run_steps(3);
+    assert!(h.state().menu_state(&h.ctx).blocked);
+    request(&h.ctx, MenuAction::NewTab);
+    h.run_steps(3);
+    assert_eq!(h.state().tabs.len(), 1);
 }
 
 #[test]
@@ -1872,7 +1883,7 @@ fn master_password_unlocks_once_per_session() {
     h.state_mut().paths = Some(paths.clone());
     h.state_mut().sites = vec![site.clone()];
     assert!(h.state().vault.salt().is_none());
-    crate::native_menu::request_settings(&h.ctx);
+    request(&h.ctx, MenuAction::Settings);
     h.run_steps(5);
     h.get_by_label("Enable master password").click();
     h.run_steps(5);
@@ -1922,7 +1933,7 @@ fn master_password_unlocks_once_per_session() {
     assert!(matches!(h.state().dialog, Some(Dialog::Secret { .. })));
 
     h.state_mut().dialog = None;
-    crate::native_menu::request_settings(&h.ctx);
+    request(&h.ctx, MenuAction::Settings);
     h.run_steps(4);
     h.get_by_label("Enable master password").click();
     h.run_steps(4);

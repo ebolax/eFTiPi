@@ -17,6 +17,7 @@ use crate::config::{self, Logon, Paths, Site};
 use crate::format;
 use crate::icons::{self, Icon};
 use crate::local;
+use crate::native_menu::{self, Action as MenuAction};
 use crate::pane::{Action, Pane, Row, Side};
 use crate::prompt::PromptDialog;
 use crate::secrets::Vault;
@@ -266,6 +267,7 @@ pub struct App {
     bookmarks: Vec<config::Bookmark>,
     settings: Settings,
     settings_open: bool,
+    menus: Option<native_menu::Menus>,
     quick_password: String,
     log: Vec<LogLine>,
     /// The tab shown.
@@ -327,6 +329,7 @@ impl App {
             active: 0,
             settings,
             settings_open: false,
+            menus: native_menu::install(&cc.egui_ctx),
             quick_password: String::new(),
             log: Vec::new(),
             dialog: None,
@@ -1047,132 +1050,81 @@ impl App {
 
     // Drawing.
 
-    fn menu_bar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        egui::MenuBar::new().ui(ui, |ui| {
-            let mut menus = Vec::new();
-            let file = ui.menu_button("File", |ui| {
-                ui.set_min_width(200.0);
-                if icons::menu_item(ui, Icon::Server, "Site Manager…", true) {
-                    self.open_site_manager(None);
-                    ui.close();
+    fn menu_blocked(&self) -> bool {
+        self.dialog.is_some()
+            || self.master.is_some()
+            || self.site_manager.is_some()
+            || self.tab.prompt.is_some()
+    }
+
+    fn menu_state(&self, ctx: &egui::Context) -> native_menu::State {
+        native_menu::State {
+            blocked: self.menu_blocked(),
+            settings: self.settings_open,
+            typing: ctx.egui_wants_keyboard_input(),
+            reconnect: self.tab.attempt.is_some(),
+            connected: self.tab.state != ConnState::Idle,
+            edits: self.tab.edits.iter().map(|e| e.remote.clone()).collect(),
+            policy: self.settings.exists,
+            cancellable: self.any_cancellable(),
+            bookmarks: self
+                .shown_bookmarks()
+                .map(|(i, b)| (i, b.name.clone()))
+                .collect(),
+            log: self.settings.show_log,
+            compare: self.settings.compare,
+            sync: self.tab.sync,
+        }
+    }
+
+    fn menu_actions(&mut self, ctx: &egui::Context) {
+        use MenuAction::*;
+        for action in native_menu::take_actions(ctx) {
+            match action {
+                Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Settings => {
+                    self.settings_open = true;
+                    ctx.move_to_top(egui::LayerId::new(
+                        egui::Order::Middle,
+                        egui::Id::new("settings-window"),
+                    ));
                 }
-                ui.menu_button("Import sites", |ui| {
-                    ui.set_min_width(220.0);
-                    if icons::menu_item(ui, Icon::Import, "From FileZilla", true) {
-                        self.import_sites(false, false);
-                        ui.close();
-                    }
-                    if icons::menu_item(ui, Icon::Import, "From a FileZilla file…", true) {
-                        self.import_sites(false, true);
-                        ui.close();
-                    }
-                    if icons::menu_item(ui, Icon::Key, "From ~/.ssh/config", true) {
-                        self.import_sites(true, false);
-                        ui.close();
-                    }
-                });
-                if icons::menu_item(ui, Icon::Plus, "New tab   Cmd+T", true) {
-                    self.new_tab();
-                    ui.close();
-                }
-                if icons::menu_item(ui, Icon::Close, "Close tab   Cmd+W", true) {
-                    self.close_tab(self.active);
-                    ui.close();
-                }
-                ui.separator();
-                let connected = self.tab.state != ConnState::Idle;
-                if icons::menu_item(ui, Icon::Reconnect, "Reconnect", self.tab.attempt.is_some()) {
-                    self.reconnect(ctx);
-                    ui.close();
-                }
-                if icons::menu_item(ui, Icon::Disconnect, "Disconnect", connected) {
-                    self.disconnect();
-                    ui.close();
-                }
-                if self.editing() {
-                    ui.separator();
-                    ui.weak("Being edited (click to stop)");
-                    let mut stop = None;
-                    for edited in &self.tab.edits {
-                        let name = path::file_name(&edited.remote);
-                        if icons::menu_item(ui, Icon::External, name, true) {
-                            stop = Some(edited.remote.clone());
-                            ui.close();
-                        }
-                    }
-                    if let Some(remote) = stop {
-                        self.stop_editing(&remote);
-                    }
-                }
-                ui.separator();
-                if icons::menu_item(ui, Icon::Quit, "Quit", true) {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            });
-            menus.push(file.response);
-            let transfer = ui.menu_button("Transfer", |ui| {
-                ui.set_min_width(220.0);
-                ui.weak("If the target file exists:");
-                let mut policy = self.settings.exists;
-                for option in Exists::ALL {
-                    if ui
-                        .radio_value(&mut policy, option, option.label())
-                        .clicked()
-                    {
-                        ui.close();
+                _ if self.menu_blocked() => continue,
+                CloseSettings => self.settings_open = false,
+                _ if self.settings_open => continue,
+                SiteManager => self.open_site_manager(None),
+                ImportFileZilla => self.import_sites(false, false),
+                ChooseFileZilla => self.import_sites(false, true),
+                ImportSsh => self.import_sites(true, false),
+                NewTab => self.new_tab(),
+                CloseTab => self.close_tab(self.active),
+                Reconnect => self.reconnect(ctx),
+                Disconnect => self.disconnect(),
+                StopEditing(remote) => self.stop_editing(&remote),
+                Policy(policy) => self.set_policy(policy),
+                CancelAll => self.each_transfers(Transfers::cancel_all),
+                ClearFinished => self.each_transfers(Transfers::remove_finished),
+                RetryFailed => self.each_transfers(Transfers::retry_failed),
+                AddBookmark => self.open_bookmark_dialog(),
+                GoTo(index) => {
+                    if let Some(bookmark) = self.bookmarks.get(index).cloned() {
+                        self.go_to_bookmark(&bookmark);
                     }
                 }
-                if policy != self.settings.exists {
-                    self.set_policy(policy);
+                Remove(index) => {
+                    if index < self.bookmarks.len() {
+                        self.bookmarks.remove(index);
+                        self.save_bookmarks();
+                    }
                 }
-                ui.separator();
-                if icons::menu_item(
-                    ui,
-                    Icon::Stop,
-                    "Cancel all transfers",
-                    self.any_cancellable(),
-                ) {
-                    self.each_transfers(Transfers::cancel_all);
-                    ui.close();
-                }
-                if icons::menu_item(ui, Icon::Trash, "Clear finished transfers", true) {
-                    self.each_transfers(Transfers::remove_finished);
-                    ui.close();
-                }
-                if icons::menu_item(ui, Icon::Refresh, "Retry failed transfers", true) {
-                    self.each_transfers(Transfers::retry_failed);
-                    ui.close();
-                }
-            });
-            menus.push(transfer.response);
-            let bookmarks = ui.menu_button("Bookmarks", |ui| self.bookmarks_menu(ui));
-            menus.push(bookmarks.response);
-            let view = ui.menu_button("View", |ui| {
-                ui.set_min_width(200.0);
-                ui.checkbox(&mut self.settings.show_log, "Message log");
-                if ui.button("Equalize pane widths").clicked() {
-                    self.settings.local_pane_ratio = 0.5;
-                    ui.close();
-                }
-                ui.separator();
-                if icons::menu_item(ui, Icon::Search, "Find files…   Cmd+F", true) {
-                    self.open_search();
-                    ui.close();
-                }
-                ui.checkbox(&mut self.settings.compare, "Directory comparison");
-                let mut sync = self.tab.sync;
-                if ui.checkbox(&mut sync, "Synchronized browsing").changed() {
-                    self.toggle_sync();
-                }
-                ui.separator();
-                if icons::menu_item(ui, Icon::Refresh, "Refresh both sides   Cmd+R", true) {
-                    self.refresh_both();
-                    ui.close();
-                }
-            });
-            menus.push(view.response);
-            switch_menus_on_hover(ctx, &menus);
-        });
+                MessageLog => self.settings.show_log = !self.settings.show_log,
+                Equalize => self.settings.local_pane_ratio = 0.5,
+                Find => self.open_search(),
+                Compare => self.settings.compare = !self.settings.compare,
+                Sync => self.toggle_sync(),
+                Refresh => self.refresh_both(),
+            }
+        }
     }
 
     /// The saved sites as menu entries; the one clicked.
@@ -1301,66 +1253,28 @@ impl App {
     }
 
     /// The bookmarks for every connection and for the tab's site.
-    fn shown_bookmarks(&self) -> Vec<(usize, &config::Bookmark)> {
+    fn shown_bookmarks(&self) -> impl Iterator<Item = (usize, &config::Bookmark)> {
         let site = self.tab.site.as_ref().map(|s| s.id.as_str());
         self.bookmarks
             .iter()
             .enumerate()
-            .filter(|(_, b)| b.site.is_empty() || Some(b.site.as_str()) == site)
-            .collect()
+            .filter(move |(_, b)| b.site.is_empty() || Some(b.site.as_str()) == site)
     }
 
-    fn bookmarks_menu(&mut self, ui: &mut Ui) {
-        ui.set_min_width(220.0);
-        if icons::menu_item(ui, Icon::Bookmark, "Add bookmark…", true) {
-            let name = path::file_name(&self.tab.remote.path).to_owned();
-            let name = if name.is_empty() || self.tab.state != ConnState::Connected {
-                Path::new(&self.tab.local.path)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            } else {
-                name
-            };
-            self.dialog = Some(Dialog::Bookmark {
-                name,
-                for_site: self.tab.site.is_some(),
-            });
-            ui.close();
-        }
-        let shown: Vec<(usize, config::Bookmark)> = self
-            .shown_bookmarks()
-            .into_iter()
-            .map(|(i, b)| (i, b.clone()))
-            .collect();
-        if shown.is_empty() {
-            return;
-        }
-        ui.separator();
-        let mut go = None;
-        for (_, bookmark) in &shown {
-            if icons::menu_item(ui, Icon::Bookmark, &bookmark.name, true) {
-                go = Some(bookmark.clone());
-                ui.close();
-            }
-        }
-        ui.separator();
-        let mut remove = None;
-        ui.menu_button("Remove a bookmark", |ui| {
-            for (index, bookmark) in &shown {
-                if icons::menu_item(ui, Icon::Trash, &bookmark.name, true) {
-                    remove = Some(*index);
-                    ui.close();
-                }
-            }
+    fn open_bookmark_dialog(&mut self) {
+        let name = path::file_name(&self.tab.remote.path).to_owned();
+        let name = if name.is_empty() || self.tab.state != ConnState::Connected {
+            Path::new(&self.tab.local.path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        } else {
+            name
+        };
+        self.dialog = Some(Dialog::Bookmark {
+            name,
+            for_site: self.tab.site.is_some(),
         });
-        if let Some(bookmark) = go {
-            self.go_to_bookmark(&bookmark);
-        }
-        if let Some(index) = remove {
-            self.bookmarks.remove(index);
-            self.save_bookmarks();
-        }
     }
 
     fn go_to_bookmark(&mut self, bookmark: &config::Bookmark) {
@@ -2940,10 +2854,6 @@ impl App {
 
     fn settings_ui(&mut self, ctx: &egui::Context) {
         let id = egui::Id::new("settings-window");
-        if crate::native_menu::settings_requested(ctx) {
-            self.settings_open = true;
-            ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
-        }
         if !self.settings_open {
             return;
         }
@@ -3192,7 +3102,7 @@ impl eframe::App for App {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
 
-        egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui, &ctx));
+        self.menu_actions(&ctx);
         egui::Panel::top("toolbar")
             .frame(theme::toolbar_frame(ui.style()))
             .show(ui, |ui| self.toolbar(ui, &ctx));
@@ -3292,6 +3202,12 @@ impl eframe::App for App {
             && !prompt.show(&ctx)
         {
             self.tab.prompt = None;
+        }
+        if self.menus.is_some() {
+            let state = self.menu_state(&ctx);
+            if let Some(menus) = &mut self.menus {
+                menus.update(&ctx, state);
+            }
         }
     }
 
@@ -3427,23 +3343,6 @@ fn log_style(ui: &Ui, kind: LogKind) -> (Icon, Color32) {
             },
         ),
         LogKind::Error => (Icon::Error, ui.visuals().error_fg_color),
-    }
-}
-
-/// While one of the menu bar's menus is open, hovering another one opens
-/// that instead, as in desktop menu bars (egui only opens them on click).
-fn switch_menus_on_hover(ctx: &egui::Context, menus: &[egui::Response]) {
-    use egui::containers::Popup;
-    let id = |r: &egui::Response| Popup::default_response_id(r);
-    if !menus.iter().any(|r| Popup::is_id_open(ctx, id(r))) {
-        return;
-    }
-    if let Some(hovered) = menus
-        .iter()
-        .find(|r| r.hovered() && !Popup::is_id_open(ctx, id(r)))
-    {
-        Popup::open_id(ctx, id(hovered));
-        ctx.request_repaint();
     }
 }
 

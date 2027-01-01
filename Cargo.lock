@@ -1775,7 +1775,7 @@ dependencies = [
 
 [[package]]
 name = "eftipi-app"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1807,7 +1807,7 @@ dependencies = [
 
 [[package]]
 name = "eftipi-remote"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aes",
  "async-trait",

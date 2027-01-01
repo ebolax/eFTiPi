@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.0.1
+
+### Drag and drop
+
+- Drag files and folders onto a folder in the same pane to move them, or
+  onto a folder in the other pane to copy them. Drop on `..` to target the
+  parent folder. The row disappears at the root of each pane.
+- A blue outline shows the destination. Drop on a column header, empty
+  space or the edge of the other list to copy into its current folder,
+  even when every visible row is a folder.
+- Use the mouse wheel while dragging, or hold the pointer at the top or
+  bottom edge of a list to scroll slowly.
+- Resolve name conflicts before moving items. Overwrite matching files,
+  keep both items with a numbered name, or skip an item. Overwriting a
+  folder merges its contents and keeps files found only in the destination.
+  You can apply a choice to the remaining file or folder conflicts in the
+  same move.
+
+### File lists and keyboard shortcuts
+
+- Press `Option+Tab` to switch between the local and remote lists while
+  connected. Each pane keeps its selection.
+- Open the context menu with `Shift+F10` or `Ctrl+Return`. The first enabled
+  command receives focus. Use `↑` and `↓` to navigate, `Return` to
+  choose a command and `Esc` to close the menu.
+- Right-click empty space below the rows to open the current folder’s
+  menu without changing the selection.
+
 ## 1.0.0
 
 eFTiPi 1.0.0 is the first stable release of eFTiPi, a file transfer client

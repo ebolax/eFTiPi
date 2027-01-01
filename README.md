@@ -12,7 +12,8 @@ FTPS or WebDAV, or work with Amazon S3 and compatible storage.
 </a>
 
 [Connect](#connect-to-a-server) · [Site Manager](#site-manager) ·
-[Files and transfers](#work-with-files) · [Remote editing](#edit-remote-files) ·
+[Files and transfers](#work-with-files) · [Drag and drop](#drag-and-drop) ·
+[Move conflicts](#move-conflicts) · [Remote editing](#edit-remote-files) ·
 [Layout](#adjust-the-layout) ·
 [Passwords](#saved-sites-and-passwords) · [Keyboard shortcuts](#keyboard-shortcuts) ·
 [Release notes](CHANGELOG.md)
@@ -146,23 +147,10 @@ Double-click a folder to open it. Changing folders scrolls to the top.
 Refreshing the same folder keeps your scroll position. Click a column
 heading to sort, then click it again to reverse the order.
 
-- To **move** files or folders, drag them onto a folder in the same pane.
-  If an item with the same name exists, eFTiPi asks [how to move it](#move-conflicts).
-- To **copy** files or folders, drag them onto a folder in the other pane.
-  The destination folder is highlighted. To copy into the other pane’s
-  current folder, drop on a column header, empty space or the edge of the
-  file list. A blue outline around the entire list confirms the destination.
-  Double-clicking a file also copies it to the other pane’s current folder.
-  Copies use your [file conflict settings](#when-a-file-already-exists).
-- While dragging, use the mouse wheel to scroll the list under the pointer.
-  Hold the pointer at the top or bottom edge to scroll slowly in that
-  direction. Move away from the edge to stop automatic scrolling.
-- Drop onto `..` to target the parent folder. This moves items in the same
-  pane or copies them to the other pane’s parent folder. The `..` row is
-  hidden at the root of either pane.
-- On S3, moving a folder copies its contents before removing the originals.
-  This can take time. An interrupted move may leave copies in both locations.
-  Buckets cannot be moved.
+While connected, press `Option+Tab` to switch between the lists. Each
+pane keeps its selection and the arrow keys act on the focused list.
+Double-click a file to copy it into the other pane’s current folder.
+
 - Use **View → Find files…** to search from the active pane. Enter part of a
   name or a pattern such as `*.log`. Double-click a result to reveal it in
   its folder.
@@ -180,6 +168,74 @@ Each folder appears in green as **Deleted** with its path after the server
 confirms removal. Successful file deletions are silent. Failed file and
 folder operations appear in red with the path and error. WebDAV reports
 a collection as one item.
+
+### Context menus
+
+Right-click a file or folder for actions on that item. To act on several
+items, right-click any item in the selection. Right-click empty space
+below the rows or the `..` row to open the **current folder’s** menu.
+You can choose **Create directory** or **Refresh** without losing your
+selection.
+
+To use the keyboard, press `Shift+F10` or `Ctrl+Return` in the active list.
+The menu opens for the selection, or for the current folder if no item
+is selected. Focus starts on the first enabled command. Use `↑` and `↓`
+to cycle through enabled commands, `Return` to choose one or `Esc` to
+return to the list.
+
+### Drag and drop
+
+Select one or more files or folders and drag any selected item. Check the
+blue outline before releasing the mouse. A single outlined row targets
+that folder. An outline around the whole list targets its current folder.
+
+| Drop target | Result |
+| --- | --- |
+| Folder in the same pane | Move the selection into that folder. |
+| Folder in the other pane | Copy the selection into that folder. |
+| `..` in the same pane | Move the selection up one level. |
+| `..` in the other pane | Copy the selection into that pane’s parent folder. |
+| Column header, empty space or edge of the other list | Copy the selection into that pane’s current folder. |
+
+Both panes stay in their current folders. The `..` row is hidden at the
+root. If every row is a folder, aim for the left or right edge of the
+other list until the entire list is outlined.
+
+While dragging, use the mouse wheel to scroll the list under the pointer.
+Hold the pointer at the top or bottom edge to scroll slowly. Move away
+from the edge to stop automatic scrolling.
+
+Copies use your [file conflict settings](#when-a-file-already-exists).
+Moves have [separate conflict choices](#move-conflicts).
+
+On S3, you can move objects and folders within a bucket. Moving a folder
+involves copying objects and removing the originals. An interruption can
+leave copies in both locations. Buckets cannot be moved.
+
+### Move conflicts
+
+When you move items within one pane, eFTiPi asks before overwriting an
+existing item, regardless of the default for uploads and downloads.
+
+- For files, **Overwrite** replaces the target. You can also use the size
+  and date rules in the [copy options](#when-a-file-already-exists).
+  If a condition is unmet, the source stays in place.
+- For folders, **Overwrite** merges their contents, including subfolders.
+  Matching files are replaced. Files found only in the target are kept.
+  If a file and a folder share a name inside the merge, both stay in place
+  and the message log shows which item was skipped.
+- **Rename** moves the incoming item under a numbered name. **Skip** leaves
+  both items untouched. These are the available choices when a file and a
+  folder share a name.
+
+Click **OK** to confirm. Use the checkbox to repeat your decision for
+remaining file conflicts or remaining folder conflicts in this move.
+For example, skipping all matching files still lets you decide what to do
+with a matching folder. Each new move asks again.
+
+**Cancel move** or `Esc` stops the current item and the rest of the move.
+Items already moved stay at their destinations. **Resume** is available
+only for uploads and downloads.
 
 ### Edit remote files
 
@@ -249,30 +305,12 @@ All tabs share each limit. For example, set **Downloads** to `2048` and
 **Uploads** to `0` to limit all downloads combined to 2 MiB/s while leaving
 uploads unrestricted.
 
-### Move conflicts
-
-When you move items within one pane, eFTiPi asks before overwriting an
-existing item, regardless of the default for uploads and downloads.
-
-- For files, **Overwrite** replaces the target. You can also use the size
-  and date rules below. If a condition is unmet, the source stays in place.
-- For folders, **Overwrite** merges their contents, including subfolders.
-  Matching files are replaced. Files found only in the target are kept.
-  If a file and a folder share a name inside the merge, both stay in place
-  and the message log shows which item was skipped.
-- **Rename** moves the incoming item under a numbered name. **Skip** leaves
-  both items untouched. These are the available choices when a file and a
-  folder share a name.
-
-The checkbox applies your answer to remaining conflicts of the same type
-in this move. **Cancel move** or `Esc` stops the remaining items. Items
-already moved stay at their destinations.
-
 ### When a file already exists
 
-Choose the default under **Transfer → If the target file exists**. Only this
-menu changes the default. The source is the file you are copying and the
-target is the existing file at the destination.
+For uploads and downloads, choose the default under **Transfer → If the
+target file exists**. Only this menu changes the default. The source is
+the file you are copying and the target is the existing file at the
+destination.
 
 | Action | Result |
 | --- | --- |
@@ -423,7 +461,8 @@ text editing takes precedence over file-list shortcuts.
 | `Return` in a message dialog | Acknowledge the message. |
 | `Esc` in Settings | Close Settings. |
 | `Esc` in Site Manager | Dismiss an open menu or deletion prompt first. Otherwise save pending edits and close. |
-| `Esc` in a file conflict | Cancel the displayed transfer, even if the checkbox is selected. |
+| `Esc` in a move conflict | Stop the current item and the rest of this move. |
+| `Esc` in an upload or download conflict | Cancel only the displayed transfer, even if the checkbox is selected. |
 | `Esc` in a confirmation or password prompt | Dismiss the prompt without confirming it. |
 
 ### Text editing

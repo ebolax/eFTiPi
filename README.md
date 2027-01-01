@@ -21,9 +21,14 @@ With eFTiPi active, look in the macOS menu bar for **File**, **Transfer**,
 **Bookmarks** and **View**. The window starts with the toolbar and Quickconnect.
 Press `Cmd+,` to open **Settings…**.
 
-[![ReadRichards Reader](screenshot1.png)](screenshot1.png)
+[![eFTiPi](screenshot1.png)](screenshot1.png)
 
-## Install with Homebrew
+## Installation
+
+This guide covers the current source tree. Some features may be unavailable
+in the latest release. See the [release notes](CHANGELOG.md) for details.
+
+### Install with Homebrew
 
 Install the [eFTiPi cask](https://github.com/ebolax/homebrew-tap/blob/main/Casks/eftipi.rb) with [Homebrew](https://brew.sh/).
 
@@ -40,9 +45,10 @@ The fully qualified name [grants trust to this cask](https://docs.brew.sh/Tap-Tr
 
 ### Install from a DMG or ZIP
 
-Download the Apple Silicon DMG or ZIP from [GitHub Releases](https://github.com/ebolax/eFTiPi/releases/latest). Open the DMG and drag **eFTiPi** onto the **Applications** shortcut, or extract the ZIP and move `eFTiPi.app` to **Applications**.
+Download the Apple Silicon DMG or ZIP from [GitHub Releases](https://github.com/ebolax/eFTiPi/releases/latest).
 
-This README describes the current source tree. The Homebrew cask and published releases may have fewer features. To try the current source, see [Build and run](#build-and-run).
+- **DMG** — Open the disk image and drag **eFTiPi** onto the **Applications** shortcut.
+- **ZIP** — Extract the archive and move `eFTiPi.app` to **Applications**.
 
 ## First launch and Gatekeeper
 

@@ -219,6 +219,205 @@ fn connected_with_transfers() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn right_click_at(h: &mut Harness<'_, App>, pos: egui::Pos2) {
+    h.event(egui::Event::PointerMoved(pos));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    h.run_steps(3);
+}
+
+#[test]
+fn file_context_menu_in_empty_space() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = scratch("empty-space");
+    fs::write(dir.join("notes.md"), "notes").unwrap();
+    let mut h = harness(true);
+    let app = h.state_mut();
+    app.list_local(&dir);
+    app.tab.local.select("notes.md");
+    app.tab.remote.set_listing("/".into(), vec![]);
+    app.tab.state = ConnState::Connected;
+    h.run_steps(4);
+
+    let mut headers: Vec<_> = h
+        .query_all_by_label("Name")
+        .map(|n| n.rect().center())
+        .collect();
+    headers.sort_by(|a, b| a.x.total_cmp(&b.x));
+    assert_eq!(headers.len(), 2);
+    for (side, header) in [Side::Local, Side::Remote].into_iter().zip(headers) {
+        right_click_at(&mut h, header + egui::vec2(30.0, 90.0));
+        assert!(h.query_by_label("Open with the system's app").is_none());
+        assert!(h.query_by_label("View/Edit").is_none());
+        h.get_by_label("Create directory").click();
+        h.run_steps(3);
+        assert!(
+            matches!(h.state().dialog, Some(Dialog::Mkdir { side: target, .. }) if target == side)
+        );
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+        assert_eq!(h.state().tab.local.selected(), ["notes.md"]);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn option_tab_switches_file_panes() {
+    use egui::{Key, Modifiers};
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("first.txt"), "first").unwrap();
+    fs::write(dir.path().join("second.txt"), "second").unwrap();
+    let mut h = harness(true);
+    h.state_mut().list_local(dir.path());
+    h.run_steps(3);
+    let switch = |h: &mut Harness<'_, App>| {
+        h.key_press_modifiers(Modifiers::ALT, Key::Tab);
+        h.run_steps(3);
+    };
+    switch(&mut h);
+    assert_eq!(h.state().tab.focus, Side::Local);
+
+    let tab = &mut h.state_mut().tab;
+    tab.remote.set_listing("/".into(), tab.local.rows.clone());
+    tab.state = ConnState::Connected;
+    tab.local.select("first.txt");
+    h.run_steps(3);
+    switch(&mut h);
+    assert!(h.state().tab.remote.focused);
+    assert!(!h.state().tab.local.focused);
+    h.key_press(Key::ArrowDown);
+    h.run_steps(3);
+    assert_eq!(h.state().tab.remote.selected(), ["first.txt"]);
+    switch(&mut h);
+    assert!(h.state().tab.local.focused);
+    h.key_press(Key::ArrowDown);
+    h.run_steps(3);
+    assert_eq!(h.state().tab.local.selected(), ["second.txt"]);
+    assert_eq!(h.state().tab.remote.selected(), ["first.txt"]);
+
+    let path = h.state().tab.local.path.clone();
+    h.query_all_by_value(&path).next().unwrap().click();
+    h.run_steps(3);
+    switch(&mut h);
+    assert_eq!(h.state().tab.focus, Side::Local);
+    h.state_mut().new_tab();
+    h.run_steps(3);
+    h.key_press_modifiers(Modifiers::CTRL, Key::Tab);
+    h.run_steps(3);
+    assert_eq!(h.state().active, 0);
+    assert_eq!(h.state().tab.local.selected(), ["second.txt"]);
+}
+
+#[test]
+fn file_context_menu_shortcuts() {
+    use egui::{Key, Modifiers};
+
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = scratch("file-menu");
+    fs::write(dir.join("notes.md"), "notes").unwrap();
+    fs::create_dir(dir.join("photos")).unwrap();
+    let mut h = harness(true);
+    let app = h.state_mut();
+    app.list_local(&dir);
+    app.tab
+        .remote
+        .set_listing("/".into(), app.tab.local.rows.clone());
+    app.tab.state = ConnState::Connected;
+    app.tab.focus = Side::Local;
+    h.run_steps(4);
+
+    h.key_press_modifiers(Modifiers::CTRL, Key::Enter);
+    h.run_steps(4);
+    assert!(h.get_by_label("Create directory").is_focused());
+    h.key_press(Key::ArrowUp);
+    h.run_steps(3);
+    assert!(h.get_by_label("Refresh").is_focused());
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+
+    for (side, label) in [
+        (Side::Local, "Open with the system's app"),
+        (Side::Remote, "View/Edit"),
+    ] {
+        let tab = &mut h.state_mut().tab;
+        tab.focus = side;
+        match side {
+            Side::Local => tab.local.select("notes.md"),
+            Side::Remote => tab.remote.select("notes.md"),
+        }
+        for (modifiers, key) in [(Modifiers::SHIFT, Key::F10), (Modifiers::CTRL, Key::Enter)] {
+            h.key_press_modifiers(modifiers, key);
+            h.run_steps(4);
+            h.key_press(Key::ArrowDown);
+            h.run_steps(3);
+            assert!(h.get_by_label(label).is_focused(), "{side:?} {key:?}");
+            let tab = &h.state().tab;
+            let pane = if side == Side::Local {
+                &tab.local
+            } else {
+                &tab.remote
+            };
+            assert_eq!(pane.selected(), ["notes.md"]);
+            assert!(h.state().tab.transfers.queue().items.is_empty());
+            h.key_press(Key::Escape);
+            h.run_steps(3);
+            assert!(h.query_by_label(label).is_none());
+        }
+    }
+
+    h.state_mut().tab.remote.select_all();
+    h.key_press_modifiers(Modifiers::CTRL, Key::Enter);
+    h.run_steps(4);
+    assert!(h.query_by_label("Create directory").is_some());
+    assert!(h.query_by_label("View/Edit").is_none());
+    // Rename is disabled for a multiple selection.
+    for label in ["Create directory", "Refresh", "File permissions…"] {
+        h.key_press(Key::ArrowDown);
+        h.run_steps(3);
+        assert!(h.get_by_label(label).is_focused());
+    }
+    assert_eq!(h.state().tab.remote.selected().len(), 2);
+    assert!(h.state().tab.transfers.queue().items.is_empty());
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+
+    h.state_mut().tab.focus = Side::Local;
+    h.state_mut().tab.local.select("photos");
+    h.key_press_modifiers(Modifiers::SHIFT, Key::F10);
+    h.run_steps(4);
+    h.key_press(Key::ArrowUp);
+    h.run_steps(3);
+    assert!(h.get_by_label("Delete").is_focused());
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert!(matches!(h.state().dialog, Some(Dialog::Delete { .. })));
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert!(h.state().tab.local.path.ends_with("/photos"));
+
+    let path = h.state().tab.local.path.clone();
+    h.query_all_by_value(&path).next().unwrap().click();
+    h.run_steps(3);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::F10);
+    h.run_steps(4);
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+
+    h.state_mut().tab.remote.select("notes.md");
+    h.get_by_label("notes.md").click_secondary();
+    h.run_steps(4);
+    assert!(h.query_by_label("View/Edit").is_some());
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn failed_transfer_context_menu_covers_row() {
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -257,16 +456,7 @@ fn failed_transfer_context_menu_covers_row() {
         h.get_by_label("Progress").rect().center().x,
         h.get_by_label("example.txt").rect().center().y,
     );
-    h.event(egui::Event::PointerMoved(pos));
-    for pressed in [true, false] {
-        h.event(egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Secondary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        });
-    }
-    h.run_steps(3);
+    right_click_at(&mut h, pos);
     h.get_by_label("Remove").click();
     h.run_steps(3);
     assert!(h.state().tab.transfers.queue().items.is_empty());
@@ -535,6 +725,497 @@ fn drag(harness: &mut Harness<'_, App>, divider: egui::Pos2, target: egui::Pos2)
     harness.run_steps(2);
     harness.drop_at(target);
     harness.run_steps(3);
+}
+
+fn drag_entry(h: &mut Harness<'_, App>, from: &str, to: &str) {
+    h.run_steps(4);
+    let start = h.get_by_label(from).rect().center();
+    let end = h.get_by_label(to).rect().center();
+    drag(h, start, end);
+}
+
+#[test]
+fn folder_drop_root_has_no_parent() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("first.txt"), "first").unwrap();
+    let mut h = harness(true);
+    let tab = &mut h.state_mut().tab;
+    tab.local
+        .set_listing("/".into(), local::list(root.path()).unwrap());
+    tab.remote.set_listing("/".into(), vec![]);
+    tab.state = ConnState::Connected;
+    tab.focus = Side::Remote;
+    h.run_steps(4);
+    assert!(h.query_by_label("..").is_none());
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F10);
+    h.run_steps(4);
+    assert!(h.get_by_label("Create directory").is_focused());
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    h.get_by_label("first.txt").click();
+    h.run_steps(3);
+    assert_eq!(h.state().tab.local.selected(), ["first.txt"]);
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    h.run_steps(4);
+    assert!(h.query_by_label("Open with the system's app").is_some());
+}
+
+#[test]
+fn folder_drop_parent_move_and_copy() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = tempfile::tempdir().unwrap();
+    let local = root.path().join("local");
+    let served = root.path().join("served");
+    fs::create_dir_all(local.join("sub/docs")).unwrap();
+    fs::create_dir_all(served.join("sub/images")).unwrap();
+    fs::write(local.join("sub/docs/readme"), "text").unwrap();
+    fs::write(served.join("sub/images/photo"), "image").unwrap();
+    fs::write(local.join("sub/local.txt"), "local").unwrap();
+    fs::write(served.join("sub/remote.txt"), "remote").unwrap();
+    let server = TestServer::start(&served, &root.path().join("known_hosts"));
+    let mut h = harness(true);
+    h.state_mut().list_local(&local.join("sub"));
+    connect(&mut h, &server);
+    h.run_steps(4);
+    assert_eq!(h.query_all_by_label("..").count(), 1);
+    h.state_mut().remote_action(Action::Open("sub".into()));
+    wait(&mut h, "remote subfolder", |app| {
+        app.tab.remote.path == "/sub"
+    });
+
+    let mut drop_on_parent = |name: &str, side: Side| {
+        h.run_steps(4);
+        let start = h.get_by_label(name).rect().center();
+        let mut parents: Vec<_> = h
+            .query_all_by_label("..")
+            .map(|n| n.rect().center())
+            .collect();
+        parents.sort_by(|a, b| a.x.total_cmp(&b.x));
+        assert_eq!(parents.len(), 2);
+        drag(&mut h, start, parents[usize::from(side == Side::Remote)]);
+    };
+    drop_on_parent("docs", Side::Remote);
+    drop_on_parent("remote.txt", Side::Local);
+    drop_on_parent("local.txt", Side::Local);
+    drop_on_parent("images", Side::Remote);
+
+    wait(&mut h, "parent copies and moves", |app| {
+        app.tab.remote.row("images").is_none()
+            && app
+                .tab
+                .transfers
+                .queue()
+                .items
+                .iter()
+                .filter(|i| !i.is_dir && i.state == State::Done)
+                .count()
+                == 2
+    });
+    assert_eq!(fs::read(served.join("docs/readme")).unwrap(), b"text");
+    assert_eq!(fs::read(local.join("remote.txt")).unwrap(), b"remote");
+    assert!(local.join("sub/docs/readme").exists());
+    assert!(served.join("sub/remote.txt").exists());
+    assert_eq!(fs::read(local.join("local.txt")).unwrap(), b"local");
+    assert_eq!(fs::read(served.join("images/photo")).unwrap(), b"image");
+    assert!(!local.join("sub/local.txt").exists());
+    assert!(!served.join("sub/images").exists());
+    assert_eq!(h.state().tab.remote.path, "/sub");
+    assert!(h.state().tab.local.path.ends_with("/sub"));
+}
+
+fn choose_move(h: &mut Harness<'_, App>, choice: &str) {
+    h.run_steps(3);
+    h.get_by_label(choice).click();
+    h.run_steps(3);
+    h.get_by_label("OK").click();
+    h.run_steps(4);
+}
+
+#[test]
+fn folder_drop_move_conflicts() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for remote in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("data");
+        let dest = dir.join("destination");
+        for folder in [&dir, &dest] {
+            fs::create_dir_all(folder.join("docs/nested")).unwrap();
+            fs::write(folder.join("docs/nested/shared"), "old").unwrap();
+            fs::write(folder.join("report.txt"), "old").unwrap();
+            fs::write(folder.join("both.txt"), "old").unwrap();
+        }
+        fs::create_dir(dir.join("docs/linked")).unwrap();
+        fs::write(dir.join("docs/linked/private"), "preserve").unwrap();
+        std::os::unix::fs::symlink("linked", dir.join("docs/shortcut")).unwrap();
+        fs::write(dir.join("docs/nested/shared"), "new").unwrap();
+        fs::write(dir.join("docs/new"), "incoming").unwrap();
+        fs::write(dest.join("docs/nested/keep"), "keep").unwrap();
+        fs::write(dir.join("report.txt"), "new").unwrap();
+        fs::write(dir.join("both.txt"), "incoming").unwrap();
+        fs::write(dest.join("both 1.txt"), "keep").unwrap();
+
+        let mut h = harness(true);
+        let server = remote.then(|| TestServer::start(&dir, &root.path().join("known_hosts")));
+        if let Some(server) = &server {
+            connect(&mut h, server);
+        } else {
+            h.state_mut().list_local(&dir);
+        }
+        for (name, choice) in [
+            ("report.txt", "Overwrite"),
+            ("both.txt", "Rename"),
+            ("docs", "Overwrite"),
+        ] {
+            drag_entry(&mut h, name, "destination");
+            wait(&mut h, "move question", |app| {
+                !app.tab.move_conflicts.is_empty()
+            });
+            h.run_steps(3);
+            if name == "docs" {
+                assert!(h.query_by_label("The folder already exists").is_some());
+                assert!(h.query_by_label("Overwrite if source newer").is_none());
+                assert_eq!(fs::read(dest.join("docs/nested/shared")).unwrap(), b"old");
+            }
+            assert!(dir.join(name).exists());
+            choose_move(&mut h, choice);
+            wait(&mut h, "move listing", |app| {
+                let pane = if remote {
+                    &app.tab.remote
+                } else {
+                    &app.tab.local
+                };
+                pane.row(name).is_none()
+            });
+            assert!(!dir.join(name).exists());
+        }
+        assert_eq!(fs::read(dest.join("report.txt")).unwrap(), b"new");
+        assert_eq!(fs::read(dest.join("both.txt")).unwrap(), b"old");
+        assert_eq!(fs::read(dest.join("both 1.txt")).unwrap(), b"keep");
+        assert_eq!(fs::read(dest.join("both 2.txt")).unwrap(), b"incoming");
+        assert_eq!(fs::read(dest.join("docs/nested/shared")).unwrap(), b"new");
+        assert_eq!(fs::read(dest.join("docs/nested/keep")).unwrap(), b"keep");
+        assert_eq!(fs::read(dest.join("docs/new")).unwrap(), b"incoming");
+        assert!(dest.join("docs/shortcut").is_symlink());
+        assert_eq!(
+            fs::read(dest.join("docs/shortcut/private")).unwrap(),
+            b"preserve"
+        );
+    }
+}
+
+#[test]
+fn folder_drop_local_move() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    fs::create_dir(dir.join("destination")).unwrap();
+    fs::create_dir(dir.join("source-dir")).unwrap();
+    fs::write(dir.join("source-dir/child"), "child").unwrap();
+    fs::write(dir.join("source.txt"), "file").unwrap();
+    fs::write(dir.join("source-old"), "original").unwrap();
+    fs::write(dir.join("destination/source-old"), "keep").unwrap();
+    let mut h = harness(true);
+    h.state_mut().list_local(dir);
+    let pane = &mut h.state_mut().tab.local;
+    pane.filter = "source".into();
+    pane.select_all();
+    pane.filter.clear();
+    drag_entry(&mut h, "source.txt", "source-dir");
+    assert!(dir.join("source.txt").exists());
+    drag_entry(&mut h, "source.txt", "destination");
+    wait(&mut h, "local move question", |app| {
+        !app.tab.move_conflicts.is_empty()
+    });
+    h.run_steps(3);
+    assert!(h.query_by_label("The file already exists").is_some());
+    assert!(h.query_by_label("Resume").is_none());
+    choose_move(&mut h, "Skip");
+    wait(&mut h, "remaining local move", |app| {
+        app.tab.local.row("source.txt").is_none()
+    });
+    assert!(!dir.join("source.txt").exists());
+    assert!(!dir.join("source-dir").exists());
+    assert_eq!(
+        fs::read(dir.join("destination/source.txt")).unwrap(),
+        b"file"
+    );
+    assert_eq!(
+        fs::read(dir.join("destination/source-dir/child")).unwrap(),
+        b"child"
+    );
+    assert_eq!(fs::read(dir.join("source-old")).unwrap(), b"original");
+    assert_eq!(
+        fs::read(dir.join("destination/source-old")).unwrap(),
+        b"keep"
+    );
+    assert!(h.state().tab.local.row("source.txt").is_none());
+}
+
+fn drop_outline(h: &Harness<'_, App>, row: egui::Pos2) -> egui::Rect {
+    h.output()
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(r)
+                if r.stroke.color == theme::ACCENT
+                    && r.stroke.width == 2.0
+                    && r.rect.contains(row) =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("blue drop outline")
+}
+
+#[test]
+fn folder_drop_scroll_during_drag() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = tempfile::tempdir().unwrap();
+    for i in 0..60 {
+        fs::create_dir(root.path().join(format!("local-{i}"))).unwrap();
+    }
+    let mut h = harness_with_step(true, 1.0 / 60.0);
+    h.state_mut().list_local(root.path());
+    let tab = &mut h.state_mut().tab;
+    let mut rows = tab.local.rows.clone();
+    for row in &mut rows {
+        row.name = row.name.replace("local", "remote");
+    }
+    tab.remote.set_listing("/".into(), rows);
+    tab.state = ConnState::Connected;
+    h.run_steps(5);
+    let start = h.get_by_label("local-0").rect().center();
+    let row = h.get_by_label("remote-3").rect().center();
+    let header = h
+        .query_all_by_label("Name")
+        .map(|n| n.rect().center())
+        .max_by_key(|p| p.x as i32)
+        .unwrap();
+    h.hover_at(start);
+    h.drag_at(start);
+    h.run_steps(2);
+    h.hover_at(header);
+    h.run_steps(3);
+    let panel = drop_outline(&h, row);
+    h.hover_at(panel.center_bottom() - egui::vec2(0.0, 3.0));
+    h.run_steps(24);
+    let scrolled = h.get_by_label("remote-3").rect().center().y;
+    assert!(
+        (10.0..40.0).contains(&(row.y - scrolled)),
+        "before {} after {scrolled}",
+        row.y
+    );
+    h.hover_at(panel.center());
+    h.run_steps(3);
+    let stopped = h.get_by_label("remote-3").rect().center().y;
+    h.run_steps(8);
+    assert_eq!(h.get_by_label("remote-3").rect().center().y, stopped);
+    h.hover_at(panel.center_top() + egui::vec2(0.0, 3.0));
+    h.run_steps(32);
+    assert_eq!(h.get_by_label("remote-3").rect().center(), row);
+    let wheel = |h: &mut Harness<'_, App>, pos, delta| {
+        h.hover_at(pos);
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            phase: egui::TouchPhase::Move,
+            delta: egui::vec2(0.0, delta),
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(24);
+    };
+    wheel(&mut h, panel.center(), -2000.0);
+    assert!(h.query_by_label("remote-59").is_some());
+    assert_eq!(h.get_by_label("local-0").rect().center(), start);
+    wheel(&mut h, panel.center(), 2000.0);
+    assert_eq!(h.get_by_label("remote-3").rect().center(), row);
+    wheel(&mut h, start, -2000.0);
+    assert_eq!(h.state().tab.local.selected(), ["local-0"]);
+    let target = h.get_by_label("local-56").rect().center();
+    h.hover_at(target);
+    h.run_steps(3);
+    h.drop_at(target);
+    h.run_steps(3);
+    wait(&mut h, "move after scrolling", |app| {
+        app.tab.local.row("local-0").is_none()
+    });
+    assert!(root.path().join("local-56/local-0").is_dir());
+}
+
+#[test]
+fn folder_drop_at_pane_edges_uses_current_directory() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = tempfile::tempdir().unwrap();
+    let local = root.path().join("local");
+    let served = root.path().join("served");
+    for i in 0..40 {
+        fs::create_dir_all(local.join(format!("full/local-{i}"))).unwrap();
+        fs::create_dir_all(served.join(format!("remote-{i}"))).unwrap();
+    }
+    fs::write(local.join("upload.txt"), "upload").unwrap();
+    fs::write(served.join("remote-0/download.txt"), "download").unwrap();
+    let server = TestServer::start(&served, &root.path().join("known_hosts"));
+    let mut h = harness(true);
+    h.state_mut().list_local(&local);
+    connect(&mut h, &server);
+
+    for (source, folder, side) in [
+        ("upload.txt", "remote-2", Side::Remote),
+        ("download.txt", "local-2", Side::Local),
+    ] {
+        h.run_steps(4);
+        let start = h.get_by_label(source).rect().center();
+        let row = h.get_by_label(folder).rect().center();
+        let header = h
+            .query_all_by_label("Name")
+            .map(|n| n.rect().center())
+            .min_by_key(|pos| (pos.x - row.x).abs() as i32)
+            .unwrap();
+        h.hover_at(start);
+        h.drag_at(start);
+        h.run_steps(2);
+        h.hover_at(header);
+        h.run_steps(3);
+        let panel = drop_outline(&h, row);
+        h.hover_at(row);
+        h.run_steps(2);
+        assert!(drop_outline(&h, row).height() < panel.height());
+        let inside = panel.shrink(5.0);
+        for point in [
+            inside.left_center(),
+            inside.right_center(),
+            inside.center_top(),
+            inside.center_bottom(),
+        ] {
+            h.hover_at(point);
+            h.run_steps(2);
+            assert_eq!(drop_outline(&h, row), panel);
+        }
+        // Release over a folder row on upload and in the outer padding on download.
+        let edge = egui::pos2(
+            if side == Side::Remote {
+                inside.left()
+            } else {
+                panel.right() + 3.0
+            },
+            row.y,
+        );
+        h.hover_at(edge);
+        h.run_steps(2);
+        assert_eq!(drop_outline(&h, row), panel);
+        h.drop_at(edge);
+        h.run_steps(3);
+        wait(&mut h, "edge copy", |app| {
+            app.tab
+                .transfers
+                .queue()
+                .items
+                .iter()
+                .any(|item| path::file_name(&item.remote) == source && item.state == State::Done)
+        });
+        if side == Side::Remote {
+            wait(&mut h, "refreshed upload listing", |app| {
+                app.tab.remote.row(source).is_some()
+            });
+            assert_eq!(fs::read(served.join(source)).unwrap(), b"upload");
+            h.state_mut().list_local(&local.join("full"));
+            h.state_mut().remote_action(Action::Open("remote-0".into()));
+            wait(&mut h, "download source", |app| {
+                app.tab.remote.row("download.txt").is_some()
+            });
+        } else {
+            assert_eq!(
+                fs::read(local.join("full/download.txt")).unwrap(),
+                b"download"
+            );
+        }
+    }
+}
+
+#[test]
+fn folder_drop_copy_and_remote_move() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = tempfile::tempdir().unwrap();
+    let (local, served) = (root.path().join("local"), root.path().join("served"));
+    fill(&local, &served);
+    fs::write(served.join("upload/deploy.sh"), "keep").unwrap();
+    let server = TestServer::start(&served, &root.path().join("known_hosts"));
+    let mut h = harness(true);
+    h.state_mut().list_local(&local);
+    connect(&mut h, &server);
+
+    drag_entry(&mut h, "site", "upload");
+    drag_entry(&mut h, "deploy.sh", "photos");
+    wait(&mut h, "folder transfers", |app| {
+        app.tab
+            .transfers
+            .queue()
+            .items
+            .iter()
+            .filter(|i| !i.is_dir && i.state == State::Done)
+            .count()
+            == 2
+    });
+    assert_eq!(
+        fs::read(served.join("upload/site/index.html")).unwrap(),
+        b"<h1>hi</h1>"
+    );
+    assert_eq!(
+        fs::read(local.join("photos/deploy.sh")).unwrap(),
+        b"#!/bin/sh\n"
+    );
+    assert!(local.join("site/index.html").exists());
+    assert!(served.join("deploy.sh").exists());
+    assert!(!local.join("deploy.sh").exists());
+    assert!(!served.join("site").exists());
+
+    drag_entry(&mut h, "deploy.sh", "upload");
+    wait(&mut h, "move conflict", |app| {
+        !app.tab.move_conflicts.is_empty()
+    });
+    h.run_steps(3);
+    assert!(h.query_by_label("The file already exists").is_some());
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.state().tab.move_conflicts.is_empty());
+    assert_eq!(fs::read(served.join("upload/deploy.sh")).unwrap(), b"keep");
+    assert!(served.join("deploy.sh").exists());
+    drag_entry(&mut h, "deploy.sh", "logs");
+    drag_entry(&mut h, "public_html", "logs");
+    wait(&mut h, "remote moves", |app| {
+        app.tab.remote.row("deploy.sh").is_none() && app.tab.remote.row("public_html").is_none()
+    });
+    assert_eq!(
+        fs::read(served.join("logs/deploy.sh")).unwrap(),
+        b"#!/bin/sh\n"
+    );
+    assert_eq!(
+        fs::read(served.join("logs/public_html/index.php")).unwrap(),
+        b"<?php"
+    );
+    assert!(!served.join("deploy.sh").exists());
+    assert!(!served.join("public_html").exists());
+    assert_eq!(h.state().tab.remote.path, "/");
+
+    // The rest of the opposite pane still targets the current directory.
+    h.run_steps(4);
+    let start = h.get_by_label("notes.md").rect().center();
+    let blank = h.get_by_label("database.sql.gz").rect().center() + egui::vec2(0.0, 32.0);
+    drag(&mut h, start, blank);
+    assert!(
+        h.state()
+            .tab
+            .transfers
+            .queue()
+            .items
+            .iter()
+            .any(|i| i.remote == "/notes.md")
+    );
+    wait(&mut h, "upload to current directory", |app| {
+        app.tab.remote.row("notes.md").is_some()
+    });
+    assert_eq!(fs::read(served.join("notes.md")).unwrap(), b"# Notes\n");
 }
 
 #[test]
@@ -1761,6 +2442,24 @@ fn s3_buckets_and_upload() {
         b"<h1>hi</h1>"
     );
     save(&mut harness, "s3");
+    fs::create_dir_all(served.join("backups/target")).unwrap();
+    fs::write(served.join("backups/target/keep"), "keep").unwrap();
+    harness.state_mut().remote_action(Action::Refresh);
+    wait(&mut harness, "S3 destination", |app| {
+        app.tab.remote.row("target").is_some()
+    });
+    harness
+        .state_mut()
+        .remote_action(Action::Move(vec!["site".into()], "target".into()));
+    wait(&mut harness, "S3 folder move", |app| {
+        app.tab.remote.row("site").is_none()
+            || app.log.iter().any(|line| line.kind == LogKind::Error)
+    });
+    assert_eq!(
+        fs::read(served.join("backups/target/site/index.html")).unwrap(),
+        b"<h1>hi</h1>"
+    );
+    assert!(!served.join("backups/site/index.html").exists());
     let _ = fs::remove_dir_all(&dir);
 }
 

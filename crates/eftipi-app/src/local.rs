@@ -54,6 +54,25 @@ pub fn walk(dir: &Path) -> io::Result<Vec<(PathBuf, bool)>> {
     Ok(out)
 }
 
+/// Move without replacing an existing file, directory or dangling symlink.
+pub fn move_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::{CString, c_char, c_int, c_uint};
+    use std::os::unix::ffi::OsStrExt;
+
+    unsafe extern "C" {
+        fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
+    }
+    const RENAME_EXCL: c_uint = 0x00000004;
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: Both NUL-terminated paths remain valid throughout the macOS call.
+    if unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_EXCL) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// Deletes files and directories, with everything in them.
 pub fn delete(path: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;

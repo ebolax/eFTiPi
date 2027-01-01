@@ -3,6 +3,7 @@
 //! menu, and dragging to the other side.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use egui::{Align, Layout, RichText, Sense, Ui};
@@ -40,9 +41,14 @@ enum SortBy {
     Type,
 }
 
+// The inner rim and outer padding shared by drop highlighting and scrolling.
+const DRAG_EDGE: f32 = 10.0;
+const DRAG_PADDING: egui::Vec2 = egui::vec2(8.0, 4.0);
+
 /// What dragging carries: entries of a pane's directory, by name.
 #[derive(Debug, Clone)]
 pub struct DragPayload {
+    origin: Arc<()>,
     pub side: Side,
     pub names: Vec<String>,
 }
@@ -62,7 +68,9 @@ pub enum Action {
     /// To the other side.
     Transfer(Vec<String>),
     /// Entries dragged here from the other side.
-    Dropped(Vec<String>),
+    Dropped(Vec<String>, Option<String>),
+    /// Entries dropped on a folder in their own pane.
+    Move(Vec<String>, String),
     Mkdir,
     Rename(String),
     Delete(Vec<String>),
@@ -75,6 +83,7 @@ pub enum Action {
 enum ScrollTarget {
     Top,
     Entry(usize),
+    Menu,
 }
 
 pub struct Pane {
@@ -97,6 +106,9 @@ pub struct Pane {
     pub marks: HashMap<String, Mark>,
     /// Whether keys act on this pane.
     pub focused: bool,
+    /// Distinguish the same path on different tabs or connections during a drag.
+    origin: Arc<()>,
+    pub drop_folder: Option<String>,
     scroll_to: Option<ScrollTarget>,
     /// What's been typed to find an entry, and when.
     typed: String,
@@ -121,6 +133,8 @@ impl Pane {
             filter: String::new(),
             marks: HashMap::new(),
             focused: false,
+            origin: Arc::new(()),
+            drop_folder: None,
             scroll_to: None,
             typed: String::new(),
             typed_at: 0.0,
@@ -132,6 +146,7 @@ impl Pane {
     /// in the same directory.
     pub fn set_listing(&mut self, path: String, rows: Vec<Row>) {
         if path != self.path {
+            self.origin = Arc::new(());
             self.selected.clear();
             self.anchor = None;
             self.filter.clear();
@@ -168,7 +183,18 @@ impl Pane {
         use egui::Key;
         let visible = self.visible();
         let mut actions = Vec::new();
-        if visible.is_empty() || self.message.is_some() {
+        if self.message.is_some() {
+            return actions;
+        }
+        if ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::SHIFT, Key::F10)
+                || i.consume_key(egui::Modifiers::CTRL, Key::Enter)
+        }) {
+            self.scroll_to = Some(ScrollTarget::Menu);
+            ctx.request_repaint();
+            return actions;
+        }
+        if visible.is_empty() {
             return actions;
         }
         let (moves, enter, typed, shift, command, time) = ctx.input(|i| {
@@ -257,6 +283,7 @@ impl Pane {
     }
 
     pub fn clear(&mut self, message: impl Into<String>) {
+        self.origin = Arc::new(());
         self.rows.clear();
         self.selected.clear();
         self.message = Some(message.into());
@@ -405,33 +432,64 @@ impl Pane {
             .stroke(stroke)
             .corner_radius(6)
             .inner_margin(egui::Margin::same(1));
-        // A drop zone of our own: egui's paints over the frame's fill.
+        self.drop_folder = None;
+        let scroll = if enabled {
+            drag_scroll(ui, ui.available_rect_before_wrap(), row_pitch)
+        } else {
+            0.0
+        };
         let zone = frame.show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             if let Some(message) = self.message.clone() {
                 self.empty_state(ui, &message, enabled, &mut actions);
-                return;
+                return None;
             }
             egui::ScrollArea::horizontal()
                 .auto_shrink([false, false])
-                .show(ui, |ui| self.table(ui, enabled, row_pitch, &mut actions));
+                .show(ui, |ui| {
+                    self.table(ui, enabled, row_pitch, scroll, &mut actions)
+                })
+                .inner
         });
-        let from_other_side = egui::DragAndDrop::payload::<DragPayload>(ui.ctx())
-            .is_some_and(|p| p.side != self.side);
-        if from_other_side && enabled && zone.response.contains_pointer() {
-            ui.painter().rect_stroke(
-                zone.response.rect,
-                6,
-                egui::Stroke::new(2.0, theme::ACCENT),
-                egui::StrokeKind::Inside,
-            );
+        let Some(payload) = egui::DragAndDrop::payload::<DragPayload>(ui.ctx()) else {
+            return actions;
+        };
+        let copy = payload.side != self.side;
+        let rect = zone.response.rect;
+        // Reserve the rim for the current directory, even in an all-folder list.
+        // Include the pane padding but never reach into the opposite pane.
+        let on_edge = copy
+            && ui
+                .ctx()
+                .rect_contains_pointer(ui.layer_id(), rect.expand2(DRAG_PADDING))
+            && !ui
+                .ctx()
+                .rect_contains_pointer(ui.layer_id(), rect.shrink(DRAG_EDGE));
+        if !enabled || !(on_edge || zone.response.contains_pointer()) {
+            return actions;
         }
-        let dropped = zone.response.dnd_release_payload::<DragPayload>();
-        if let Some(payload) = dropped
-            && payload.side != self.side
-            && enabled
+
+        let accent = egui::Stroke::new(2.0, theme::ACCENT);
+        if let Some((name, row)) = zone.inner
+            && !on_edge
         {
-            actions.push(Action::Dropped(payload.names.clone()));
+            self.drop_folder = Some(name);
+            ui.painter()
+                .rect_stroke(row, 3, accent, egui::StrokeKind::Inside);
+        } else if copy {
+            ui.painter()
+                .rect_stroke(rect, 6, accent, egui::StrokeKind::Inside);
+        }
+        if ui.input(|i| i.pointer.any_released()) {
+            egui::DragAndDrop::clear_payload(ui.ctx());
+            if copy {
+                actions.push(Action::Dropped(
+                    payload.names.clone(),
+                    self.drop_folder.take(),
+                ));
+            } else if let Some(folder) = self.drop_folder.take() {
+                actions.push(Action::Move(payload.names.clone(), folder));
+            }
         }
         actions
     }
@@ -504,7 +562,14 @@ impl Pane {
             })
     }
 
-    fn table(&mut self, ui: &mut Ui, enabled: bool, row_pitch: f32, actions: &mut Vec<Action>) {
+    fn table(
+        &mut self,
+        ui: &mut Ui,
+        enabled: bool,
+        row_pitch: f32,
+        scroll: f32,
+        actions: &mut Vec<Action>,
+    ) -> Option<(String, egui::Rect)> {
         let visible = self.visible();
         let text_height = ui.text_style_height(&egui::TextStyle::Body);
         let remote = self.side == Side::Remote;
@@ -525,11 +590,30 @@ impl Pane {
             .auto_shrink(false)
             .sense(Sense::click_and_drag())
             .cell_layout(Layout::left_to_right(Align::Center));
+        let has_parent = !self.path.trim_end_matches('/').is_empty();
+        let offset = usize::from(has_parent);
+        let mut open_directory = false;
+        let mut menu_row = None;
         table = match self.scroll_to.take() {
             Some(ScrollTarget::Top) => table.vertical_scroll_offset(0.0),
-            // Row zero is the parent directory.
-            Some(ScrollTarget::Entry(position)) => table.scroll_to_row(position + 1, None),
-            None => table,
+            Some(ScrollTarget::Entry(position)) => table.scroll_to_row(position + offset, None),
+            Some(ScrollTarget::Menu) if enabled => {
+                let selected = |&i: &usize| self.selected.contains(&self.rows[i].name);
+                menu_row = self
+                    .anchor
+                    .filter(|&pos| visible.get(pos).is_some_and(selected))
+                    .or_else(|| visible.iter().position(selected))
+                    .map(|pos| pos + offset);
+                if let Some(row) = menu_row {
+                    // Virtualized rows may appear only after scrolling.
+                    self.scroll_to = Some(ScrollTarget::Menu);
+                    table.scroll_to_row(row, None)
+                } else {
+                    open_directory = true;
+                    table
+                }
+            }
+            _ => table,
         };
         for &width in &widths {
             table = table.column(Column::exact(width));
@@ -553,7 +637,18 @@ impl Pane {
         let rows = &self.rows;
         let marks = &self.marks;
         let side = self.side;
-        table
+        let mut hovered_folder = None;
+        let mut drop_target = |response: &egui::Response, name: &str| {
+            if enabled
+                && let Some(payload) = response.dnd_hover_payload::<DragPayload>()
+                && (payload.side != side
+                    || (Arc::ptr_eq(&payload.origin, &self.origin)
+                        && !payload.names.iter().any(|n| n == name)))
+            {
+                hovered_folder = Some((name.to_owned(), response.interact_rect));
+            }
+        };
+        let mut body = table
             .header(text_height + 10.0, |mut header| {
                 for (title, by) in headers {
                     header.col(|ui| {
@@ -592,10 +687,12 @@ impl Pane {
                 let height = row_pitch - body.ui_mut().spacing().item_spacing.y;
                 let row_height = height.max(text_height).max(16.0);
                 body.ui_mut().spacing_mut().item_spacing.y = row_pitch - row_height;
-                // ".." first, as FileZilla shows it; its menu is the
-                // directory's.
-                body.rows(row_height, visible.len() + 1, |mut row| {
-                    if row.index() == 0 {
+                body.rows(row_height, visible.len() + offset, |mut row| {
+                    let open = menu_row == Some(row.index());
+                    if open {
+                        self.scroll_to = None;
+                    }
+                    if has_parent && row.index() == 0 {
                         row.col(|ui| {
                             ui.add(Icon::FolderUp.image(ui));
                             ui.add(egui::Label::new("..").selectable(false));
@@ -604,17 +701,16 @@ impl Pane {
                             row.col(|_| {});
                         }
                         let response = row.response();
+                        drop_target(&response, "..");
                         if response.double_clicked() {
                             up = true;
                         }
                         if enabled {
-                            response.context_menu(|ui| {
-                                menu(ui, side, &[], false, actions);
-                            });
+                            response.context_menu(|ui| menu(ui, side, &[], false, false, actions));
                         }
                         return;
                     }
-                    let index = visible[row.index() - 1];
+                    let index = visible[row.index() - offset];
                     let entry = &rows[index];
                     let mark = marks.get(&entry.name).copied();
                     row.set_selected(selected.contains(&entry.name));
@@ -683,6 +779,9 @@ impl Pane {
                         });
                     }
                     let response = row.response();
+                    if entry.is_dir {
+                        drop_target(&response, &entry.name);
+                    }
                     if response.double_clicked() {
                         double = Some(index);
                     } else if response.clicked() {
@@ -699,15 +798,43 @@ impl Pane {
                             vec![entry.name.clone()]
                         };
                         let opens = targets.len() == 1 && entry.is_dir;
-                        response.context_menu(|ui| {
-                            menu(ui, side, &targets, opens, actions);
+                        row_menu(&response, open).show(|ui| {
+                            menu(ui, side, &targets, opens, open, actions);
                         });
                     }
-                    if response.drag_started() || response.dragged() {
+                    // Scrolling can reuse this row for a different entry during a drag.
+                    if response.drag_started() {
                         dragged = Some((index, response));
                     }
                 });
             });
+
+        if scroll != 0.0 {
+            let max = (body.content_size.y - body.inner_rect.height()).max(0.0);
+            let next = (body.state.offset.y + scroll).clamp(0.0, max);
+            if next != body.state.offset.y {
+                body.state.offset.y = next;
+                body.state.store(ui.ctx(), body.id);
+                ui.request_repaint();
+            }
+        }
+
+        // A keyboard directory menu must also work at root with no empty space.
+        if enabled {
+            let popup = egui::Popup::menu(&ui.response())
+                .id(body.id.with("directory-menu"))
+                .at_position(body.inner_rect.left_top())
+                .open_memory(open_directory.then_some(egui::SetOpenCommand::Bool(true)));
+            popup.show(|ui| menu(ui, side, &[], false, open_directory, actions));
+        }
+
+        // Empty space below the rows has the same directory menu as "..".
+        let mut empty = body.inner_rect;
+        empty.min.y += body.content_size.y;
+        if enabled && empty.is_positive() {
+            ui.interact(empty, body.id.with("empty"), Sense::click())
+                .context_menu(|ui| menu(ui, side, &[], false, false, actions));
+        }
 
         column_dividers(ui, id, origin, columns, widths);
 
@@ -721,7 +848,7 @@ impl Pane {
             self.sort_rows();
         }
         if !enabled {
-            return;
+            return None;
         }
         if up {
             actions.push(Action::Up);
@@ -740,6 +867,7 @@ impl Pane {
         }
         if let Some((_, response)) = dragged {
             response.dnd_set_drag_payload(DragPayload {
+                origin: self.origin.clone(),
                 side: self.side,
                 names: self.selected(),
             });
@@ -752,6 +880,7 @@ impl Pane {
                 actions.push(Action::Transfer(vec![row.name.clone()]));
             }
         }
+        hovered_folder
     }
 
     fn click(&mut self, index: usize, modifiers: egui::Modifiers, visible: &[usize]) {
@@ -818,16 +947,78 @@ fn legend(ui: &mut Ui) {
     }
 }
 
+/// egui disables wheel scrolling while a widget is dragged. Route the wheel
+/// to just the list under the pointer and give it priority over edge scrolling.
+fn drag_scroll(ui: &Ui, rect: egui::Rect, row_pitch: f32) -> f32 {
+    if !egui::DragAndDrop::has_payload_of_type::<DragPayload>(ui.ctx())
+        || !ui
+            .ctx()
+            .rect_contains_pointer(ui.layer_id(), rect.expand2(DRAG_PADDING))
+    {
+        return 0.0;
+    }
+    ui.input_mut(|i| {
+        if !i.pointer.primary_down() {
+            return 0.0;
+        }
+        let wheel = std::mem::take(&mut i.smooth_scroll_delta.y);
+        if wheel != 0.0 {
+            return -wheel;
+        }
+        let Some(pos) = i.pointer.interact_pos() else {
+            return 0.0;
+        };
+        let step = row_pitch * 3.0 * i.stable_dt.min(0.05);
+        if pos.y < rect.top() + DRAG_EDGE {
+            -step
+        } else if pos.y > rect.bottom() - DRAG_EDGE {
+            step
+        } else {
+            0.0
+        }
+    })
+}
+
+fn row_menu(response: &egui::Response, open: bool) -> egui::Popup<'_> {
+    let popup = egui::Popup::context_menu(response);
+    if open {
+        egui::Popup::open_id(&response.ctx, popup.get_id());
+    }
+    // Keyboard-opened popups have no stored pointer position.
+    if popup.is_open()
+        && !response.secondary_clicked()
+        && egui::Popup::position_of_id(&response.ctx, popup.get_id()).is_none()
+    {
+        popup.at_position(response.interact_rect.left_bottom())
+    } else {
+        popup
+    }
+}
+
 /// The context menu of entries (`targets`), or of the directory when
 /// there are none.
-fn menu(ui: &mut Ui, side: Side, targets: &[String], opens: bool, actions: &mut Vec<Action>) {
+fn menu(
+    ui: &mut Ui,
+    side: Side,
+    targets: &[String],
+    opens: bool,
+    focus_first: bool,
+    actions: &mut Vec<Action>,
+) {
     let any = !targets.is_empty();
     let (transfer_icon, transfer) = match side {
         Side::Local => (Icon::Upload, "Upload"),
         Side::Remote => (Icon::Download, "Download"),
     };
+    let mut enabled = Vec::new();
     let mut item = |ui: &mut Ui, icon: Icon, label: &str, on: bool, action: Action| {
-        if icons::menu_item(ui, icon, label, on) {
+        let button = icons::menu_button(ui, icon, label, on);
+        if on {
+            enabled.push(button.id);
+        }
+        if button.clicked() {
+            // Return must not also confirm a dialog opened by this action.
+            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             actions.push(action);
             ui.close();
         }
@@ -889,6 +1080,27 @@ fn menu(ui: &mut Ui, side: Side, targets: &[String], opens: bool, actions: &mut 
         any,
         Action::Delete(targets.to_vec()),
     );
+
+    if focus_first {
+        ui.memory_mut(|m| m.request_focus(enabled[0]));
+    } else if let Some(index) = ui.memory(|m| enabled.iter().position(|&id| m.has_focus(id))) {
+        let step = ui.input_mut(|i| {
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                Some(1)
+            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                Some(enabled.len() - 1)
+            } else {
+                None
+            }
+        });
+        if let Some(step) = step {
+            ui.memory_mut(|m| {
+                // Override egui's geometric navigation so focus stays in the menu.
+                m.move_focus(egui::FocusDirection::None);
+                m.request_focus(enabled[(index + step) % enabled.len()]);
+            });
+        }
+    }
 }
 
 /// Names in "natural" order: `file2` before `file10`, case aside.

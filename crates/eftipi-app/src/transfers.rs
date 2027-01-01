@@ -49,6 +49,33 @@ impl Exists {
         Exists::Skip,
     ];
 
+    /// Common size and time rules for copies and same-pane moves.
+    pub fn skip_reason(
+        self,
+        source: (u64, Option<SystemTime>),
+        target: (u64, Option<SystemTime>),
+    ) -> Option<&'static str> {
+        // SFTP modification times have whole-second resolution.
+        let seconds = |time: Option<SystemTime>| {
+            time.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+        };
+        match self {
+            Self::OverwriteIfDifferentSize | Self::OverwriteIfDifferentSizeOrNewer
+                if source.0 != target.0 =>
+            {
+                None
+            }
+            Self::OverwriteIfDifferentSize => Some("the sizes are equal"),
+            Self::OverwriteIfNewer | Self::OverwriteIfDifferentSizeOrNewer
+                if seconds(source.1) <= seconds(target.1) =>
+            {
+                Some("the target isn't older")
+            }
+            _ => None,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Exists::Ask => "Ask",
@@ -549,7 +576,7 @@ fn finish(shared: &Shared, id: u64, outcome: Outcome) {
 }
 
 /// Insert a number before the last extension, including for names like .env.
-fn numbered_path(path: &Path, number: u64) -> PathBuf {
+pub(crate) fn numbered_path(path: &Path, number: u64) -> PathBuf {
     let mut name = path.file_stem().unwrap_or_default().to_os_string();
     name.push(format!(" {number}"));
     if let Some(extension) = path.extension() {
@@ -752,25 +779,15 @@ fn run(
                         }
                         0
                     }
-                    Exists::OverwriteIfDifferentSize | Exists::OverwriteIfDifferentSizeOrNewer
-                        if source.0 != target_size =>
-                    {
-                        0
-                    }
-                    Exists::OverwriteIfDifferentSize => {
-                        return Outcome::Skipped("the sizes are equal".into());
-                    }
-                    Exists::OverwriteIfNewer | Exists::OverwriteIfDifferentSizeOrNewer => {
-                        // In whole seconds: SFTP has no more.
-                        let secs = |t: Option<SystemTime>| {
-                            t.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                                .map(|d| d.as_secs())
-                        };
-                        if secs(source.1) > secs(target_modified) {
-                            0
-                        } else {
-                            return Outcome::Skipped("the target isn't older".into());
+                    Exists::OverwriteIfNewer
+                    | Exists::OverwriteIfDifferentSize
+                    | Exists::OverwriteIfDifferentSizeOrNewer => {
+                        if let Some(reason) =
+                            action.skip_reason(source, (target_size, target_modified))
+                        {
+                            return Outcome::Skipped(reason.into());
                         }
+                        0
                     }
                     Exists::Resume if target_size < source.0 => target_size,
                     Exists::Resume if target_size == source.0 => {

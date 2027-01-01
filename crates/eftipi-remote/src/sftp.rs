@@ -158,7 +158,17 @@ impl Sftp {
 
     /// What `path` is, following a link; `None` if there is nothing there.
     pub fn stat(&self, path: &str) -> Result<Option<RemoteEntry>, Error> {
-        match self.connection.block_on(self.session.metadata(path)) {
+        self.attributes(path, true)
+    }
+
+    fn attributes(&self, path: &str, follow: bool) -> Result<Option<RemoteEntry>, Error> {
+        let result = if follow {
+            self.connection.block_on(self.session.metadata(path))
+        } else {
+            self.connection
+                .block_on(self.session.symlink_metadata(path))
+        };
+        match result {
             Ok(attrs) => Ok(Some(RemoteEntry::new(
                 path::file_name(path).to_owned(),
                 &attrs,
@@ -356,6 +366,10 @@ impl crate::remote::Session for Sftp {
 
     fn stat(&mut self, path: &str) -> Result<Option<RemoteEntry>, Error> {
         Sftp::stat(self, path)
+    }
+
+    fn lstat(&mut self, path: &str) -> Result<Option<RemoteEntry>, Error> {
+        self.attributes(path, false)
     }
 
     fn mkdir(&mut self, path: &str) -> Result<(), Error> {

@@ -17,6 +17,7 @@ use crate::config::{self, Logon, Paths, Site};
 use crate::format;
 use crate::icons::{self, Icon};
 use crate::local;
+use crate::moves;
 use crate::native_menu::{self, Action as MenuAction};
 use crate::pane::{Action, Pane, Row, Side};
 use crate::prompt::PromptDialog;
@@ -213,6 +214,8 @@ pub struct Tab {
     state: ConnState,
     attempt: Option<Attempt>,
     transfers: Transfers,
+    move_conflicts: std::collections::VecDeque<moves::Pending>,
+    local_moves: Option<moves::LocalWorker>,
     /// The pane keys act on.
     focus: Side,
     /// The server's home directory, for the Home button.
@@ -242,6 +245,8 @@ impl Tab {
             state: ConnState::Idle,
             attempt: None,
             transfers: Transfers::new(exists),
+            move_conflicts: Default::default(),
+            local_moves: None,
             focus: Side::Local,
             remote_home: String::new(),
             security_key_login: false,
@@ -292,6 +297,22 @@ pub struct App {
     exists_choice: Exists,
     /// Remember the checkbox across tabs until quit. Each answer still applies to one batch.
     exists_all: bool,
+}
+
+fn local_drop_target(dir: &Path, folder: &str) -> PathBuf {
+    if folder == ".." {
+        dir.parent().unwrap_or(dir).to_owned()
+    } else {
+        dir.join(folder)
+    }
+}
+
+fn remote_drop_target(dir: &str, folder: &str) -> String {
+    if folder == ".." {
+        path::parent(dir)
+    } else {
+        path::join(dir, folder)
+    }
 }
 
 impl App {
@@ -643,6 +664,7 @@ impl App {
         }
         // Unanswered, the login is cancelled.
         self.tab.prompt = None;
+        self.tab.move_conflicts.retain(|p| p.side == Side::Local);
         self.tab.transfers.stop();
         self.tab.connection = None;
         if self.tab.state != ConnState::Idle {
@@ -754,6 +776,7 @@ impl App {
                         }
                     }
                 }
+                Event::MoveConflict(pending) => self.tab.move_conflicts.push_back(*pending),
                 Event::Changed(dir) => {
                     if dir == self.tab.remote.path {
                         self.list_remote(dir);
@@ -782,6 +805,22 @@ impl App {
     }
 
     fn poll_transfers(&mut self) {
+        while let Some(report) = self
+            .tab
+            .local_moves
+            .as_ref()
+            .and_then(|worker| worker.rx.try_recv().ok())
+        {
+            for (kind, text) in report.log {
+                self.log(kind, text);
+            }
+            if let Some(pending) = report.pending {
+                self.tab.move_conflicts.push_back(pending);
+            }
+            if self.tab.local.path == report.dir || self.tab.local.path == report.target {
+                self.list_local(&PathBuf::from(&self.tab.local.path));
+            }
+        }
         let (local, remote, log) = {
             let mut queue = self.tab.transfers.queue();
             (
@@ -849,8 +888,19 @@ impl App {
             Action::Home => self.list_local(&local::home()),
             Action::SiteManager => self.open_site_manager(None),
             Action::Refresh => self.list_local(&dir),
-            Action::Transfer(names) => self.upload(&names),
-            Action::Dropped(names) => self.download(&names),
+            Action::Transfer(names) => self.upload(&names, None),
+            Action::Dropped(names, folder) => self.download(&names, folder.as_deref()),
+            Action::Move(names, folder) => {
+                let target = local_drop_target(&dir, &folder);
+                self.run_move(
+                    Side::Local,
+                    moves::Batch::new(
+                        self.tab.local.path.clone(),
+                        target.display().to_string(),
+                        names,
+                    ),
+                );
+            }
             Action::Mkdir => {
                 self.dialog = Some(Dialog::Mkdir {
                     side: Side::Local,
@@ -904,8 +954,25 @@ impl App {
             Action::Home => self.list_remote(self.tab.remote_home.clone()),
             Action::SiteManager => self.open_site_manager(None),
             Action::Refresh => self.list_remote(dir),
-            Action::Transfer(names) => self.download(&names),
-            Action::Dropped(names) => self.upload(&names),
+            Action::Transfer(names) => self.download(&names, None),
+            Action::Dropped(names, folder) => self.upload(&names, folder.as_deref()),
+            Action::Move(names, folder) => {
+                let target = remote_drop_target(&dir, &folder);
+                if self
+                    .tab
+                    .attempt
+                    .as_ref()
+                    .is_some_and(|a| a.params.protocol() == Protocol::S3)
+                    && (dir == "/" || target == "/")
+                {
+                    self.log(
+                        LogKind::Error,
+                        "S3 objects must stay inside a bucket".into(),
+                    );
+                    return;
+                }
+                self.run_move(Side::Remote, moves::Batch::new(dir, target, names));
+            }
             Action::Mkdir => {
                 self.dialog = Some(Dialog::Mkdir {
                     side: Side::Remote,
@@ -984,13 +1051,36 @@ impl App {
         }
     }
 
+    fn run_move(&mut self, side: Side, batch: moves::Batch) {
+        match side {
+            Side::Remote => {
+                if let Some(session) = &self.tab.session {
+                    session.send(Command::Move(batch));
+                }
+            }
+            Side::Local => {
+                let worker = self
+                    .tab
+                    .local_moves
+                    .get_or_insert_with(|| moves::LocalWorker::start(self.ctx.clone()));
+                if worker.tx.send(batch).is_err() {
+                    self.tab.local_moves = None;
+                    self.log(LogKind::Error, "The local move worker stopped".into());
+                }
+            }
+        }
+    }
+
     /// Queues the local entries `names` for upload to the remote directory.
-    fn upload(&mut self, names: &[String]) {
+    fn upload(&mut self, names: &[String], folder: Option<&str>) {
         let Some(server) = self.server() else {
             self.log(LogKind::Error, "Connect to a server to upload".into());
             return;
         };
         let dir = PathBuf::from(&self.tab.local.path);
+        let remote = &self.tab.remote.path;
+        let target = folder.map(|name| remote_drop_target(remote, name));
+        let remote = target.as_deref().unwrap_or(remote);
         let items = names
             .iter()
             .filter_map(|name| {
@@ -998,7 +1088,7 @@ impl App {
                 Some(NewItem {
                     direction: Direction::Upload,
                     local: dir.join(name),
-                    remote: path::join(&self.tab.remote.path, name),
+                    remote: path::join(remote, name),
                     is_dir: row.is_dir,
                     size: row.size,
                 })
@@ -1033,11 +1123,14 @@ impl App {
 
     /// Queues the remote entries `names` for download to the local
     /// directory.
-    fn download(&mut self, names: &[String]) {
+    fn download(&mut self, names: &[String], folder: Option<&str>) {
         let Some(server) = self.server() else {
             return;
         };
-        let dir = PathBuf::from(&self.tab.local.path);
+        let mut dir = PathBuf::from(&self.tab.local.path);
+        if let Some(folder) = folder {
+            dir = local_drop_target(&dir, folder);
+        }
         let items = names
             .iter()
             .filter_map(|name| {
@@ -1058,7 +1151,8 @@ impl App {
     // Drawing.
 
     fn menu_blocked(&self) -> bool {
-        self.dialog.is_some()
+        !self.tab.move_conflicts.is_empty()
+            || self.dialog.is_some()
             || self.master.is_some()
             || self.site_manager.is_some()
             || self.tab.prompt.is_some()
@@ -1988,7 +2082,11 @@ impl App {
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         let Some(mut dialog) = self.dialog.take() else {
-            self.exists_dialog(ctx);
+            if self.tab.move_conflicts.is_empty() {
+                self.exists_dialog(ctx);
+            } else {
+                self.move_dialog(ctx);
+            }
             return;
         };
         let mut keep = true;
@@ -2521,6 +2619,54 @@ impl App {
         }
     }
 
+    fn move_dialog(&mut self, ctx: &egui::Context) {
+        let pending = self.tab.move_conflicts.front_mut().unwrap();
+        let mut confirm = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::new("move-conflict")).show(ctx, |ui| {
+            ui.set_width(560.0);
+            let folders = pending.source.dir && pending.target.dir;
+            let mixed = pending.source.dir != pending.target.dir;
+            let title = if pending.target.dir { "The folder already exists" } else { "The file already exists" };
+            let detail = if mixed {
+                "A file and a folder have the same name. Rename the incoming item or skip it."
+            } else if folders {
+                "Overwrite merges both folders, replaces matching files in subfolders and keeps other files in the target."
+            } else {
+                "Choose how to move this file. Overwrite replaces the target and removes the source."
+            };
+            header(ui, Icon::Warning, title, detail);
+            let side = match pending.side { Side::Local => "On this computer", Side::Remote => "On the server" };
+            for (label, path, info) in [("Source", &pending.from, &pending.source), ("Target", &pending.to, &pending.target)] {
+                conflict_card(ui, label, side, path, (!info.dir).then_some(info.size), info.modified);
+                ui.add_space(4.0);
+            }
+            conflict_options(ui, &mut pending.choice, |choice| match choice {
+                Exists::Resume | Exists::Ask => false,
+                Exists::Skip | Exists::Rename => true,
+                Exists::Overwrite => !mixed,
+                _ => !mixed && !folders,
+            });
+            if !mixed {
+                ui.checkbox(&mut pending.all, if folders {
+                    "Apply to remaining folder conflicts in this move"
+                } else {
+                    "Apply to remaining file conflicts in this move"
+                });
+            }
+            buttons(ui, |ui| {
+                confirm = ui.add(theme::primary_button("OK")).clicked();
+                cancel = ui.add(theme::secondary_button("Cancel move")).clicked();
+            });
+        });
+        if cancel || modal.should_close() {
+            self.tab.move_conflicts.pop_front();
+        } else if confirm {
+            let pending = self.tab.move_conflicts.pop_front().unwrap();
+            self.run_move(pending.side, pending.decide());
+        }
+    }
+
     /// Asks what to do about the first transfer whose target exists.
     fn exists_dialog(&mut self, ctx: &egui::Context) {
         let items = self.all_items();
@@ -2562,59 +2708,25 @@ impl App {
                     "On the server",
                 ),
             };
-            let card = |ui: &mut Ui, title: &str, side: &str, path: &str, size: u64, time| {
-                theme::card(ui.style()).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.add(Icon::for_file(&name).sized(ui, 28.0));
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                ui.strong(title);
-                                ui.weak(side);
-                            });
-                            ui.add(egui::Label::new(RichText::new(path).small()).truncate());
-                            ui.label(format!(
-                                "{} bytes · {}",
-                                format::size_exact(size),
-                                format::time(time)
-                            ));
-                        });
-                    });
-                });
-            };
-            card(
+            conflict_card(
                 ui,
                 "Source",
                 source_side,
                 &source,
-                conflict.source_size,
+                Some(conflict.source_size),
                 conflict.source_modified,
             );
             ui.add_space(4.0);
-            card(
+            conflict_card(
                 ui,
                 "Target",
                 target_side,
                 &target,
-                conflict.target_size,
+                Some(conflict.target_size),
                 conflict.target_modified,
             );
             ui.add_space(8.0);
-            ui.scope(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.spacing_mut().interact_size.y = 18.0;
-                for option in Exists::ALL
-                    .into_iter()
-                    .filter(|option| *option != Exists::Ask)
-                {
-                    let radio = ui.radio_value(&mut self.exists_choice, option, option.label());
-                    if option == Exists::Rename {
-                        radio.on_hover_text(
-                            "Keep both files by adding a number before the extension.",
-                        );
-                    }
-                }
-            });
+            conflict_options(ui, &mut self.exists_choice, |_| true);
             ui.add_space(4.0);
             let all = if waiting == 2 {
                 "Do this for the other file too".to_owned()
@@ -2793,6 +2905,19 @@ impl App {
         {
             return;
         }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::Tab)) {
+            if !self.menu_blocked()
+                && !egui::Popup::is_any_open(ctx)
+                && ctx.memory(|m| m.is_above_modal_layer(egui::LayerId::background()))
+            {
+                self.tab.focus = match self.tab.focus {
+                    Side::Local if self.tab.state == ConnState::Connected => Side::Remote,
+                    _ => Side::Local,
+                };
+                ctx.request_repaint();
+            }
+            return;
+        }
         if ctx.input_mut(|i| {
             i.consume_key(egui::Modifiers::COMMAND, egui::Key::R)
                 || i.consume_key(egui::Modifiers::NONE, egui::Key::F5)
@@ -2838,9 +2963,7 @@ impl App {
         }
     }
 
-    /// What a drag will do. Entries dragged between the sides get a copy
-    /// cursor over the other side and a no-drop one elsewhere, with a label
-    /// at the pointer. Files dragged from Finder mark the remote pane.
+    /// Show the operation and destination under the pointer.
     fn drag_feedback(
         &self,
         ctx: &egui::Context,
@@ -2855,26 +2978,38 @@ impl App {
                 Side::Local => (remote, Icon::Upload, "Upload"),
                 Side::Remote => (local, Icon::Download, "Download"),
             };
-            let over = target.contains(pointer);
-            ctx.set_cursor_icon(if over {
-                egui::CursorIcon::Copy
+            let folder = self.tab.local.drop_folder.as_ref().or(self
+                .tab
+                .remote
+                .drop_folder
+                .as_ref());
+            let (icon, verb, cursor) = if connected && target.contains(pointer) {
+                (icon, verb, egui::CursorIcon::Copy)
+            } else if folder.is_some() {
+                (Icon::Folder, "Move", egui::CursorIcon::Move)
             } else {
-                egui::CursorIcon::NoDrop
-            });
+                (icon, verb, egui::CursorIcon::NoDrop)
+            };
+            ctx.set_cursor_icon(cursor);
             let what = match payload.names.as_slice() {
                 [name] => name.clone(),
                 names => format!("{} items", names.len()),
             };
+            let destination = folder.map_or_else(String::new, |name| format!(" to {name}"));
             egui::Area::new(egui::Id::new("drag-label"))
                 .order(egui::Order::Tooltip)
                 .fixed_pos(pointer + egui::vec2(16.0, 12.0))
                 .interactable(false)
                 .show(ctx, |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.set_opacity(if over { 1.0 } else { 0.6 });
+                        ui.set_opacity(if cursor == egui::CursorIcon::NoDrop {
+                            0.6
+                        } else {
+                            1.0
+                        });
                         ui.horizontal(|ui| {
                             ui.add(icon.sized(ui, 14.0));
-                            ui.label(format!("{verb} {what}"));
+                            ui.label(format!("{verb} {what}{destination}"));
                         });
                     });
                 });
@@ -3317,7 +3452,7 @@ impl eframe::App for App {
         }
 
         self.settings_ui(&ctx);
-        if !self.settings_open && self.master.is_none() {
+        if !self.settings_open && self.master.is_none() && self.tab.move_conflicts.is_empty() {
             self.tab_keys(&ctx);
             self.keys(&ctx, typing);
         }
@@ -3475,6 +3610,60 @@ fn log_style(ui: &Ui, kind: LogKind) -> (Icon, Color32) {
         ),
         LogKind::Error => (Icon::Error, ui.visuals().error_fg_color),
     }
+}
+
+fn conflict_card(
+    ui: &mut Ui,
+    title: &str,
+    side: &str,
+    path: &str,
+    size: Option<u64>,
+    time: Option<std::time::SystemTime>,
+) {
+    theme::card(ui.style()).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.add(
+                if size.is_none() {
+                    Icon::Folder
+                } else {
+                    Icon::for_file(path::file_name(path))
+                }
+                .sized(ui, 28.0),
+            );
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(title);
+                    ui.weak(side);
+                });
+                ui.add(egui::Label::new(RichText::new(path).small()).truncate());
+                ui.label(format!(
+                    "{} · {}",
+                    size.map_or_else(
+                        || "Folder".to_owned(),
+                        |n| format!("{} bytes", format::size_exact(n))
+                    ),
+                    format::time(time)
+                ));
+            });
+        });
+    });
+}
+
+fn conflict_options(ui: &mut Ui, choice: &mut Exists, show: impl Fn(Exists) -> bool) {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.spacing_mut().interact_size.y = 18.0;
+        for option in Exists::ALL
+            .into_iter()
+            .filter(|option| *option != Exists::Ask && show(*option))
+        {
+            let radio = ui.radio_value(choice, option, option.label());
+            if option == Exists::Rename {
+                radio.on_hover_text("Keep both items by adding a number to the incoming name.");
+            }
+        }
+    });
 }
 
 /// A dialog's head: a big icon, the title, and what it's about.

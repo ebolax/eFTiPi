@@ -224,10 +224,21 @@ pub trait Session: Send {
     /// What `path` is; `None` if there is nothing there.
     fn stat(&mut self, path: &str) -> Result<Option<RemoteEntry>, Error>;
 
+    /// Inspect a move endpoint without following the final symbolic link
+    /// when the protocol supports it.
+    fn lstat(&mut self, path: &str) -> Result<Option<RemoteEntry>, Error> {
+        self.stat(path)
+    }
+
     fn mkdir(&mut self, path: &str) -> Result<(), Error>;
     fn remove_file(&mut self, path: &str) -> Result<(), Error>;
     fn remove_dir(&mut self, path: &str) -> Result<(), Error>;
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Error>;
+
+    /// Move a file or directory to a new path after the caller checks the target.
+    fn move_entry(&mut self, from: &str, to: &str) -> Result<(), Error> {
+        self.rename(from, to)
+    }
 
     /// Sets the mode bits of `path`, `0o644` and the like.
     fn chmod(&mut self, path: &str, mode: u32) -> Result<(), Error>;

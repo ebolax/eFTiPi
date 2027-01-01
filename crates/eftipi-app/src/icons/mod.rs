@@ -246,9 +246,13 @@ pub fn icon_text_button(ui: &mut Ui, icon: Icon, text: impl Into<WidgetText>) ->
 
 /// A menu entry with an icon.
 pub fn menu_item(ui: &mut Ui, icon: Icon, text: &str, enabled: bool) -> bool {
+    menu_button(ui, icon, text, enabled).clicked()
+}
+
+pub fn menu_button(ui: &mut Ui, icon: Icon, text: &str, enabled: bool) -> Response {
     let button = egui::Button::image_and_text(for_button(icon), text)
         .image_tint_follows_text_color(!icon.is_colored());
-    ui.add_enabled(enabled, button).clicked()
+    ui.add_enabled(enabled, button)
 }
 
 /// Mono icons in buttons are white and tinted by the button's text color.

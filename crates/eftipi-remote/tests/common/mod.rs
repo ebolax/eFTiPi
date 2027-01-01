@@ -129,6 +129,15 @@ pub fn round_trip(params: Params, dir: &Path, caps: Caps) {
         "{walked:?}"
     );
 
+    // Move a non-empty folder without changing its contents.
+    let target = path::join(&base, "target");
+    sftp.mkdir(&target).unwrap();
+    sftp.move_entry(&path::join(&base, "a"), &path::join(&target, "a"))
+        .unwrap();
+    assert!(sftp.stat(&renamed).unwrap().is_none());
+    let moved = path::join(&target, "a/renamed.bin");
+    assert_eq!(sftp.stat(&moved).unwrap().unwrap().size, data.len() as u64);
+
     // Errors say what and where.
     let error = sftp.list(&path::join(&base, "missing")).unwrap_err();
     assert!(error.message.contains("missing"), "{error}");

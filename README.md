@@ -146,8 +146,23 @@ Double-click a folder to open it. Changing folders scrolls to the top.
 Refreshing the same folder keeps your scroll position. Click a column
 heading to sort, then click it again to reverse the order.
 
-- Drag files or folders between panes to upload or download them.
-  Double-click a file to transfer it to the other pane’s current folder.
+- To **move** files or folders, drag them onto a folder in the same pane.
+  If an item with the same name exists, eFTiPi asks [how to move it](#move-conflicts).
+- To **copy** files or folders, drag them onto a folder in the other pane.
+  The destination folder is highlighted. To copy into the other pane’s
+  current folder, drop on a column header, empty space or the edge of the
+  file list. A blue outline around the entire list confirms the destination.
+  Double-clicking a file also copies it to the other pane’s current folder.
+  Copies use your [file conflict settings](#when-a-file-already-exists).
+- While dragging, use the mouse wheel to scroll the list under the pointer.
+  Hold the pointer at the top or bottom edge to scroll slowly in that
+  direction. Move away from the edge to stop automatic scrolling.
+- Drop onto `..` to target the parent folder. This moves items in the same
+  pane or copies them to the other pane’s parent folder. The `..` row is
+  hidden at the root of either pane.
+- On S3, moving a folder copies its contents before removing the originals.
+  This can take time. An interrupted move may leave copies in both locations.
+  Buckets cannot be moved.
 - Use **View → Find files…** to search from the active pane. Enter part of a
   name or a pattern such as `*.log`. Double-click a result to reveal it in
   its folder.
@@ -233,6 +248,25 @@ and are saved for the next launch.
 All tabs share each limit. For example, set **Downloads** to `2048` and
 **Uploads** to `0` to limit all downloads combined to 2 MiB/s while leaving
 uploads unrestricted.
+
+### Move conflicts
+
+When you move items within one pane, eFTiPi asks before overwriting an
+existing item, regardless of the default for uploads and downloads.
+
+- For files, **Overwrite** replaces the target. You can also use the size
+  and date rules below. If a condition is unmet, the source stays in place.
+- For folders, **Overwrite** merges their contents, including subfolders.
+  Matching files are replaced. Files found only in the target are kept.
+  If a file and a folder share a name inside the merge, both stay in place
+  and the message log shows which item was skipped.
+- **Rename** moves the incoming item under a numbered name. **Skip** leaves
+  both items untouched. These are the available choices when a file and a
+  folder share a name.
+
+The checkbox applies your answer to remaining conflicts of the same type
+in this move. **Cancel move** or `Esc` stops the remaining items. Items
+already moved stay at their destinations.
 
 ### When a file already exists
 
@@ -350,11 +384,12 @@ Close Site Manager or dismiss any blocking dialog before using tab shortcuts.
 
 ### File lists
 
-Click the local or remote list first. While typing in a field, text editing
-takes precedence over file-list shortcuts.
+Click a file list or press `Option+Tab` to focus it. While typing in a field,
+text editing takes precedence over file-list shortcuts.
 
 | Shortcut | Action |
 | --- | --- |
+| `Option+Tab` | Switch focus between the local and remote lists while connected. Each list keeps its selection. |
 | `Cmd+R` or `F5` | Refresh both panes. Each pane’s refresh button refreshes only that side. |
 | `Cmd+F` | Open Find files for the active pane. |
 | `↑` / `↓` | Move one item up / down. |
@@ -365,6 +400,8 @@ takes precedence over file-list shortcuts.
 | `Cmd+A` | Select all visible entries, respecting the filter. |
 | `Cmd+click` | Toggle one item. Also works in search results. |
 | `Shift+click` / `Cmd+Shift+click` | Select a range / add a range to the selection. |
+| `Shift+F10` / `Ctrl+Return` | Open the context menu for the selection in the active local or remote pane. With no selection, open the current folder’s menu. |
+| `↑` / `↓` in the context menu | Move between enabled items. Press `Return` to choose an item or `Esc` to return to the file list. |
 | `Return` | Open one selected folder, transfer one file, or transfer all selected items. |
 | `Backspace` (Mac `⌫`) | Go to the parent folder. |
 | `F2` | Rename one selected item. |

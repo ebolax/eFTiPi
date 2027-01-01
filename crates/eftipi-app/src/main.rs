@@ -10,6 +10,7 @@ mod format;
 mod icons;
 mod import;
 mod local;
+mod moves;
 mod native_menu;
 mod pane;
 mod prompt;

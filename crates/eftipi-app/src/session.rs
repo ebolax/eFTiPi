@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
+use crate::moves;
 use eftipi_remote::{Error, ErrorKind, Params, RemoteEntry, Server, Session as Remote, path};
 
 /// What the UI asks of the session.
@@ -16,6 +17,7 @@ pub enum Command {
         from: String,
         to: String,
     },
+    Move(moves::Batch),
     /// Paths, and whether each is a directory (deleted with its contents).
     Delete(Vec<(String, bool)>),
     Chmod {
@@ -56,6 +58,7 @@ pub enum Event {
     },
     /// Something in the directory changed: list it again.
     Changed(String),
+    MoveConflict(Box<moves::Pending>),
     Disconnected(Option<String>),
 }
 
@@ -173,6 +176,18 @@ fn run(params: Params, start_dir: String, commands: Receiver<Command>, emit: imp
                     emit(Event::Changed(path::parent(&to)));
                 }
                 alive
+            }
+            Command::Move(batch) => {
+                let dir = batch.dir.clone();
+                let target = batch.target.clone();
+                let result = batch.run(moves::Store::Remote(worker.sftp.as_mut()), log);
+                emit(Event::Changed(dir));
+                emit(Event::Changed(target));
+                worker.check(result.map(|pending| {
+                    if let Some(pending) = pending {
+                        emit(Event::MoveConflict(Box::new(pending)));
+                    }
+                }))
             }
             Command::Delete(targets) => {
                 let mut alive = true;

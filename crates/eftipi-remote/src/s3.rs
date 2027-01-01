@@ -995,6 +995,40 @@ impl S3Session {
         Ok(done)
     }
 
+    fn copy_object(&mut self, from: &str, to: &str) -> Result<(), Error> {
+        let (Some(bucket), key) = split(from) else {
+            return Err(Error::new("the root can't be renamed"));
+        };
+        let (Some(to_bucket), to_key) = split(to) else {
+            return Err(Error::new("objects go into buckets"));
+        };
+        if key.is_empty() || to_key.is_empty() {
+            return Err(Error::new("S3 can't rename buckets"));
+        }
+        let source = format!("/{bucket}/{}", util::encode_path(key));
+        let mut response = self.s3.request(
+            "PUT",
+            &S3::uri(to_bucket, to_key),
+            &[],
+            &[("x-amz-copy-source", source)],
+            EMPTY_SHA256,
+            SendBody::none(),
+        )?;
+        if !response.status().is_success() {
+            return Err(S3::fail("renaming", from, &mut response));
+        }
+        // S3 can return a copy error inside a successful HTTP response.
+        let xml = S3::text(response, "copying an object")?;
+        let doc = roxmltree::Document::parse(&xml)
+            .map_err(|e| Error::new(format!("copying {from}: {e}")))?;
+        let root = doc.root_element();
+        if root.tag_name().name() != "CopyObjectResult" {
+            let reason = child(root, "Message").unwrap_or("unexpected copy response");
+            return Err(Error::new(format!("copying {from}: {reason}")));
+        }
+        Ok(())
+    }
+
     fn simple(&mut self, method: &str, uri: &str, what: &str, path: &str) -> Result<(), Error> {
         let mut response =
             self.s3
@@ -1204,34 +1238,44 @@ impl Session for S3Session {
     }
 
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Error> {
-        let (Some(bucket), key) = split(from) else {
-            return Err(Error::new("the root can't be renamed"));
-        };
-        let (Some(to_bucket), to_key) = split(to) else {
-            return Err(Error::new("objects go into buckets"));
-        };
-        if key.is_empty() || to_key.is_empty() {
-            return Err(Error::new("S3 can't rename buckets"));
-        }
         if self.stat(from)?.is_some_and(|e| e.is_dir()) {
             return Err(Error::new(format!(
                 "renaming {from}: S3 can't rename folders, only objects"
             )));
         }
-        // A copy, then the original deleted.
-        let source = format!("/{bucket}/{}", util::encode_path(key));
-        let mut response = self.s3.request(
-            "PUT",
-            &S3::uri(to_bucket, to_key),
-            &[],
-            &[("x-amz-copy-source", source)],
-            EMPTY_SHA256,
-            SendBody::none(),
-        )?;
-        if !response.status().is_success() {
-            return Err(S3::fail("renaming", from, &mut response));
-        }
+        self.copy_object(from, to)?;
         self.remove_file(from)
+    }
+
+    fn move_entry(&mut self, from: &str, to: &str) -> Result<(), Error> {
+        if split(from).1.is_empty() || split(to).1.is_empty() {
+            return Err(Error::new("S3 buckets cannot be moved"));
+        }
+        if !self.stat(from)?.is_some_and(|entry| entry.is_dir()) {
+            self.copy_object(from, to)?;
+            return self.remove_file(from);
+        }
+
+        // Snapshot the prefix and finish every copy before deleting any sources.
+        let entries = self.walk(from, &|| false)?;
+        self.mkdir(to)?;
+        for (relative, entry) in &entries {
+            let target = path::join(to, relative);
+            if entry.is_dir() {
+                self.mkdir(&target)?;
+            } else {
+                self.copy_object(&path::join(from, relative), &target)?;
+            }
+        }
+        for (relative, entry) in entries.iter().rev() {
+            let source = path::join(from, relative);
+            if entry.is_dir() {
+                self.remove_dir(&source)?;
+            } else {
+                self.remove_file(&source)?;
+            }
+        }
+        self.remove_dir(from)
     }
 
     fn chmod(&mut self, path: &str, _mode: u32) -> Result<(), Error> {

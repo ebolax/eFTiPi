@@ -4,9 +4,9 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Weak};
 use std::time::SystemTime;
 
 use eftipi_remote::{Server, path};
@@ -16,11 +16,16 @@ use egui_extras::{Column, TableBuilder};
 use super::{App, ConnState, LogKind};
 use crate::format;
 use crate::icons::Icon;
-use crate::pane::Side;
+use crate::pane::{Side, column_dividers, table_widths};
 use crate::theme;
 use crate::transfers::{Direction, NewItem};
 
+// Relative content widths and minimums for Name, Directory, Size and Modified.
+const RESULT_COLUMNS: &[(f32, f32)] =
+    &[(238.0, 90.0), (178.0, 85.0), (112.0, 75.0), (210.0, 120.0)];
+
 pub(super) struct Search {
+    server: Option<Weak<dyn Server>>,
     side: Side,
     dir: String,
     pattern: String,
@@ -31,6 +36,7 @@ pub(super) struct Search {
 }
 
 struct Running {
+    deleted_dirs: BTreeSet<PathBuf>,
     rx: Receiver<Found>,
     cancel: Arc<AtomicBool>,
 }
@@ -40,14 +46,48 @@ struct Found {
     path: String,
     name: String,
     is_dir: bool,
+    can_delete: bool,
     size: u64,
     modified: Option<SystemTime>,
     error: Option<String>,
 }
 
 impl Search {
+    pub(super) fn matches_server(&self, current: Option<&Arc<dyn Server>>) -> bool {
+        self.side == Side::Remote
+            && self
+                .server
+                .as_ref()
+                .zip(current)
+                .is_some_and(|(origin, server)| origin.ptr_eq(&Arc::downgrade(server)))
+    }
+
+    fn can_delete_selection(&self, current: Option<&Arc<dyn Server>>) -> bool {
+        !self.selected.is_empty()
+            && (self.side == Side::Local || self.matches_server(current))
+            && self.selected.iter().all(|&i| self.results[i].can_delete)
+    }
+
+    pub(super) fn remove_result(&mut self, path: &str, is_dir: bool) {
+        if is_dir && let Some(running) = &mut self.running {
+            // Suppress late matches from a directory already read by the worker.
+            running.deleted_dirs.insert(PathBuf::from(path));
+        }
+        let before = self.results.len();
+        self.results.retain(|item| {
+            item.path != path && !(is_dir && Path::new(&item.path).starts_with(path))
+        });
+        if self.results.len() != before {
+            self.selected.clear();
+            if self.running.is_none() {
+                self.status = format!("Found {}", self.results.len());
+            }
+        }
+    }
+
     pub(super) fn new(side: Side, dir: String) -> Self {
         Self {
+            server: None,
             side,
             dir,
             pattern: String::new(),
@@ -93,6 +133,7 @@ fn end(error: Option<String>) -> Found {
         path: String::new(),
         name: String::new(),
         is_dir: false,
+        can_delete: false,
         size: 0,
         modified: None,
         error,
@@ -122,6 +163,8 @@ fn search_local(dir: PathBuf, pattern: String, tx: Sender<Found>, cancel: Arc<At
                     path: full.display().to_string(),
                     name,
                     is_dir: meta.is_dir(),
+                    // Never delete using a lossy display path.
+                    can_delete: full.to_str().is_some(),
                     size: if meta.is_dir() { 0 } else { meta.len() },
                     modified: meta.modified().ok(),
                     error: None,
@@ -137,6 +180,7 @@ fn search_local(dir: PathBuf, pattern: String, tx: Sender<Found>, cancel: Arc<At
 
 fn search_remote(
     server: Arc<dyn Server>,
+    s3: bool,
     dir: String,
     pattern: String,
     tx: Sender<Found>,
@@ -165,14 +209,20 @@ fn search_remote(
             Err(_) => continue,
         };
         for entry in entries {
+            if matches!(entry.name.as_str(), "" | "." | "..") || entry.name.contains('/') {
+                continue;
+            }
             let full = path::join(&dir, &entry.name);
             if entry.is_dir() && !entry.symlink {
                 pending.push(full.clone());
             }
             if matches(&pattern, &entry.name) {
                 let found = Found {
-                    path: full,
                     is_dir: entry.is_dir(),
+                    can_delete: full.starts_with('/')
+                        && !(entry.is_dir() && entry.symlink)
+                        && !(s3 && path::parent(&full) == "/"),
+                    path: full,
                     size: entry.size,
                     modified: entry.modified,
                     name: entry.name,
@@ -226,20 +276,35 @@ impl App {
                     search.status = "Connect to a server to search it.".into();
                     return;
                 };
+                search.server = Some(Arc::downgrade(&server));
+                let s3 = self
+                    .tab
+                    .attempt
+                    .as_ref()
+                    .is_some_and(|a| a.params.protocol() == eftipi_remote::Protocol::S3);
                 std::thread::spawn(move || {
-                    search_remote(server, dir, pattern, tx, flag);
+                    search_remote(server, s3, dir, pattern, tx, flag);
                     ctx.request_repaint();
                 });
             }
         }
         search.status = "Searching…".into();
-        search.running = Some(Running { rx, cancel });
+        search.running = Some(Running {
+            rx,
+            cancel,
+            deleted_dirs: BTreeSet::new(),
+        });
     }
 
     pub(super) fn search_ui(&mut self, ctx: &egui::Context) {
+        let blocked = self.settings_open || self.menu_blocked();
         let Some(search) = &mut self.search else {
             return;
         };
+        let escape = !blocked
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.memory(|m| m.is_above_modal_layer(egui::LayerId::background()))
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         // What came in.
         if let Some(running) = &search.running {
             let mut finished = None;
@@ -247,6 +312,13 @@ impl App {
                 if found.name.is_empty() {
                     finished = Some(found.error);
                     break;
+                }
+                if !running.deleted_dirs.is_empty()
+                    && Path::new(&found.path)
+                        .ancestors()
+                        .any(|dir| running.deleted_dirs.contains(dir))
+                {
+                    continue;
                 }
                 search.results.push(found);
             }
@@ -261,22 +333,40 @@ impl App {
             }
         }
         let connected = self.tab.state == ConnState::Connected;
-        let mut open = true;
+        let mut open = !escape;
         let mut start = false;
         let mut stop = false;
         let mut show: Option<usize> = None;
         let mut transfer = false;
+        let mut delete = false;
         egui::Window::new("Find files")
+            // Discard oversized geometry saved by the old results layout.
+            .id(egui::Id::new("find-files"))
             .open(&mut open)
-            .default_size([680.0, 420.0])
+            .default_size([680.0, 340.0])
             .collapsible(false)
             .show(ctx, |ui| {
+                let previous = search.side;
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut search.side, Side::Local, "This computer");
                     ui.add_enabled_ui(connected, |ui| {
                         ui.selectable_value(&mut search.side, Side::Remote, "The server");
                     });
                 });
+                if search.side != previous {
+                    if let Some(running) = search.running.take() {
+                        running.cancel.store(true, Ordering::SeqCst);
+                    }
+                    let dir = match search.side {
+                        Side::Local => &self.tab.local.path,
+                        Side::Remote => &self.tab.remote.path,
+                    };
+                    search.server = None;
+                    search.dir.clone_from(dir);
+                    search.results.clear();
+                    search.selected.clear();
+                    search.status.clear();
+                }
                 egui::Grid::new("search-form")
                     .num_columns(2)
                     .spacing([10.0, 6.0])
@@ -315,19 +405,29 @@ impl App {
                 });
                 ui.add_space(4.0);
                 let row_height = ui.text_style_height(&egui::TextStyle::Body) + 8.0;
-                let available = ui.available_height() - 40.0;
-                TableBuilder::new(ui)
+                let (icon, label) = match search.side {
+                    Side::Remote => (Icon::Download, "Download here"),
+                    Side::Local => (Icon::Upload, "Upload here"),
+                };
+                // The scroll limit covers only the body. Leave room for the
+                // header and buttons so the window doesn't grow every frame.
+                let footer = 26.0 + 6.0 + 3.0 * ui.spacing().item_spacing.y;
+                let available = ui.available_height() - row_height - footer;
+                let id = egui::Id::new("search-column-ratios");
+                let widths = table_widths(ui, id, RESULT_COLUMNS);
+                let origin = ui.cursor().min;
+                let mut table = TableBuilder::new(ui)
                     .id_salt("search-results")
                     .striped(true)
-                    .resizable(true)
                     .auto_shrink(false)
+                    .min_scrolled_height(80.0)
                     .max_scroll_height(available.max(80.0))
                     .sense(egui::Sense::click())
-                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                    .column(Column::initial(200.0).clip(true))
-                    .column(Column::initial(260.0).clip(true))
-                    .column(Column::initial(80.0))
-                    .column(Column::remainder())
+                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+                for &width in &widths {
+                    table = table.column(Column::exact(width));
+                }
+                table
                     .header(row_height, |mut h| {
                         for title in ["Name", "Directory", "Size", "Modified"] {
                             h.col(|ui| {
@@ -361,13 +461,60 @@ impl App {
                             });
                             row.col(|ui| {
                                 if !found.is_dir {
-                                    ui.label(format::size(found.size));
+                                    ui.add(
+                                        egui::Label::new(format::size(found.size))
+                                            .selectable(false),
+                                    );
                                 }
                             });
                             row.col(|ui| {
-                                ui.label(format::time(found.modified));
+                                ui.add(
+                                    egui::Label::new(format::time(found.modified))
+                                        .selectable(false),
+                                );
                             });
                             let response = row.response();
+                            if response.secondary_clicked() && !search.selected.contains(&index) {
+                                search.selected.clear();
+                                search.selected.insert(index);
+                            }
+                            response.context_menu(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        search.selected.len() == 1,
+                                        egui::Button::new("Show in the list"),
+                                    )
+                                    .clicked()
+                                {
+                                    show = Some(index);
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(connected, egui::Button::new(label))
+                                    .clicked()
+                                {
+                                    transfer = true;
+                                    ui.close();
+                                }
+                                if ui.button("Copy full path").clicked() {
+                                    ui.ctx().copy_text(
+                                        search
+                                            .selected
+                                            .iter()
+                                            .map(|&i| search.results[i].path.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join("\n"),
+                                    );
+                                    ui.close();
+                                }
+                                ui.separator();
+                                let can_delete =
+                                    search.can_delete_selection(self.tab.connection.as_ref());
+                                if crate::icons::menu_item(ui, Icon::Trash, "Delete", can_delete) {
+                                    delete = true;
+                                    ui.close();
+                                }
+                            });
                             if response.double_clicked() {
                                 show = Some(index);
                             } else if response.clicked() {
@@ -381,6 +528,7 @@ impl App {
                             }
                         });
                     });
+                column_dividers(ui, id, origin, RESULT_COLUMNS, widths);
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     let one = search.selected.len() == 1;
@@ -390,10 +538,6 @@ impl App {
                     {
                         show = search.selected.first().copied();
                     }
-                    let (icon, label) = match search.side {
-                        Side::Remote => (Icon::Download, "Download here"),
-                        Side::Local => (Icon::Upload, "Upload here"),
-                    };
                     let can = !search.selected.is_empty() && connected;
                     if ui
                         .add_enabled(
@@ -404,6 +548,15 @@ impl App {
                         .clicked()
                     {
                         transfer = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            search.can_delete_selection(self.tab.connection.as_ref()),
+                            egui::Button::image_and_text(Icon::Trash.sized(ui, 14.0), "Delete"),
+                        )
+                        .clicked()
+                    {
+                        delete = true;
                     }
                 });
             });
@@ -423,12 +576,93 @@ impl App {
             self.search = None;
             return;
         }
+        if delete {
+            let selected = search.selected.iter().map(|&i| &search.results[i]);
+            let dirs: BTreeSet<_> = selected
+                .clone()
+                .filter(|item| item.is_dir)
+                .map(|item| item.path.clone())
+                .collect();
+            // A selected folder already covers all selected descendants.
+            let names = selected
+                .filter(|item| {
+                    !Path::new(&item.path)
+                        .ancestors()
+                        .skip(1)
+                        .any(|parent| parent.to_str().is_some_and(|p| dirs.contains(p)))
+                })
+                .map(|item| item.path.clone())
+                .collect();
+            self.dialog = Some(super::Dialog::Delete {
+                side: search.side,
+                search_dirs: Some(dirs),
+                names,
+            });
+        }
         if let Some(index) = show {
             let (side, full) = (search.side, search.results[index].path.clone());
             self.show_found(side, &full);
         }
         if transfer {
             self.transfer_found();
+        }
+    }
+
+    /// Search results are full paths, independent of the visible directory.
+    pub(super) fn delete_found(&mut self, side: Side, paths: Vec<String>, dirs: BTreeSet<String>) {
+        match side {
+            Side::Local => {
+                for path in paths {
+                    let is_dir = dirs.contains(&path);
+                    let result = if is_dir {
+                        std::fs::symlink_metadata(&path).and_then(|meta| {
+                            if !meta.is_dir() {
+                                return Err(std::io::Error::other(
+                                    "The search result is no longer a folder",
+                                ));
+                            }
+                            std::fs::remove_dir_all(&path)
+                        })
+                    } else {
+                        std::fs::remove_file(&path)
+                    };
+                    match result {
+                        Ok(()) => {
+                            if let Some(search) = &mut self.search
+                                && search.side == Side::Local
+                            {
+                                search.remove_result(&path, is_dir);
+                            }
+                        }
+                        Err(e) => self.log(LogKind::Error, format!("Deleting {path}: {e}")),
+                    }
+                }
+                self.list_local(&PathBuf::from(&self.tab.local.path));
+            }
+            Side::Remote => {
+                if let Some(session) = &self.tab.session
+                    && self
+                        .search
+                        .as_ref()
+                        .is_some_and(|s| s.matches_server(self.tab.connection.as_ref()))
+                {
+                    session.send(crate::session::Command::Delete {
+                        targets: paths
+                            .into_iter()
+                            .map(|path| {
+                                let is_dir = dirs.contains(&path);
+                                (path, is_dir)
+                            })
+                            .collect(),
+                        from_search: true,
+                    });
+                } else {
+                    self.log(
+                        LogKind::Error,
+                        "Search connection changed. Run the search again.".into(),
+                    );
+                }
+            }
         }
     }
 

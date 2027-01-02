@@ -19,7 +19,10 @@ pub enum Command {
     },
     Move(moves::Batch),
     /// Paths, and whether each is a directory (deleted with its contents).
-    Delete(Vec<(String, bool)>),
+    Delete {
+        targets: Vec<(String, bool)>,
+        from_search: bool,
+    },
     Chmod {
         paths: Vec<String>,
         mode: u32,
@@ -58,6 +61,10 @@ pub enum Event {
     },
     /// Something in the directory changed: list it again.
     Changed(String),
+    SearchDeleted {
+        path: String,
+        is_dir: bool,
+    },
     MoveConflict(Box<moves::Pending>),
     Disconnected(Option<String>),
 }
@@ -189,27 +196,55 @@ fn run(params: Params, start_dir: String, commands: Receiver<Command>, emit: imp
                     }
                 }))
             }
-            Command::Delete(targets) => {
+            Command::Delete {
+                targets,
+                from_search,
+            } => {
                 let mut alive = true;
                 let mut dirs = Vec::new();
                 for (target, is_dir) in targets {
-                    let result = if is_dir {
-                        worker
-                            .sftp
-                            .remove_all_with_progress(&target, &|| false, &mut |dir| {
-                                log(LogKind::Response, format!("Deleted {dir}"));
-                            })
+                    let check = if from_search {
+                        match worker.sftp.lstat(&target) {
+                            Ok(Some(entry))
+                                if entry.is_dir() == is_dir && !(is_dir && entry.symlink) =>
+                            {
+                                Ok(())
+                            }
+                            Ok(Some(_)) => Err(Error::new("The search result changed type")),
+                            Ok(None) => Err(Error::new("The search result no longer exists")),
+                            Err(error) => Err(error),
+                        }
                     } else {
-                        worker.sftp.remove_file(&target)
+                        Ok(())
+                    };
+                    let result = check
+                        .and_then(|()| {
+                            if is_dir {
+                                worker.sftp.remove_all_with_progress(
+                                    &target,
+                                    &|| false,
+                                    &mut |dir| {
+                                        log(LogKind::Response, format!("Deleted {dir}"));
+                                    },
+                                )
+                            } else {
+                                worker.sftp.remove_file(&target)
+                            }
+                        })
+                        .map_err(|mut error| {
+                            error.message = if error.message.contains(&target) {
+                                format!("Delete failed: {}", error.message)
+                            } else {
+                                format!("Failed to delete {target}: {}", error.message)
+                            };
+                            error
+                        });
+                    if from_search && result.is_ok() {
+                        emit(Event::SearchDeleted {
+                            path: target.clone(),
+                            is_dir,
+                        });
                     }
-                    .map_err(|mut error| {
-                        error.message = if error.message.contains(&target) {
-                            format!("Delete failed: {}", error.message)
-                        } else {
-                            format!("Failed to delete {target}: {}", error.message)
-                        };
-                        error
-                    });
                     if !worker.check(result) {
                         alive = false;
                         break;

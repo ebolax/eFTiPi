@@ -12,7 +12,9 @@ FTPS or WebDAV, or work with Amazon S3 and compatible storage.
 </a>
 
 [Connect](#connect-to-a-server) · [Site Manager](#site-manager) ·
-[Files and transfers](#work-with-files) · [Drag and drop](#drag-and-drop) ·
+[Files and transfers](#work-with-files) ·
+[Keyboard selection](#select-files-with-the-keyboard) ·
+[Find files](#find-files) · [Drag and drop](#drag-and-drop) ·
 [Move conflicts](#move-conflicts) · [Remote editing](#edit-remote-files) ·
 [Layout](#adjust-the-layout) ·
 [Passwords](#saved-sites-and-passwords) · [Keyboard shortcuts](#keyboard-shortcuts) ·
@@ -151,9 +153,6 @@ While connected, press `Option+Tab` to switch between the lists. Each
 pane keeps its selection and the arrow keys act on the focused list.
 Double-click a file to copy it into the other pane’s current folder.
 
-- Use **View → Find files…** to search from the active pane. Enter part of a
-  name or a pattern such as `*.log`. Double-click a result to reveal it in
-  its folder.
 - **View → Directory comparison** highlights differences between the panes.
   **View → Synchronized browsing** links folder navigation on both sides.
 - Choose **Bookmarks → Add bookmark…** to save the current folders. For a
@@ -168,6 +167,85 @@ Each folder appears in green as **Deleted** with its path after the server
 confirms removal. Successful file deletions are silent. Failed file and
 folder operations appear in red with the path and error. WebDAV reports
 a collection as one item.
+
+### Select files with the keyboard
+
+In either file list, use `↑` or `↓` to select a starting row. You can
+also click a file or folder. While connected, press `Option+Tab` to switch
+panes. Each pane remembers its own selection.
+
+A **thin blue outline** marks the focused row in the active list. A **blue
+background** marks each selected item. You can move the outline to inspect
+another row while keeping the same files selected.
+
+#### Select separate items
+
+Suppose a folder contains five files and you want the first, third and
+fifth. Hold `Cmd` only while moving with the arrows.
+**Release `Cmd` before pressing `Space`.**
+
+| What you do | Focused file | Selected files |
+| --- | --- | --- |
+| Press `Home` to select file 1 | 1 | 1 |
+| Hold `Cmd` and press `↓` twice | 3 | 1 |
+| Release `Cmd` and press `Space` | 3 | 1, 3 |
+| Hold `Cmd` and press `↓` twice | 5 | 1, 3 |
+| Release `Cmd` and press `Space` | 5 | 1, 3, 5 |
+
+To remove file 3 from this selection, hold `Cmd` and press `↑` twice.
+Release `Cmd` and press `Space`. Files 1 and 5 stay selected, and the
+outline stays on file 3. Pressing `Return` now transfers **only files 1
+and 5** to the folder open in the opposite pane. With a single folder
+selected, `Return` opens it.
+
+#### Select a continuous range
+
+Use `↑` or `↓` alone to select one row and start a new range. Hold
+`Shift` and press `↓` or `↑` repeatedly. The starting row stays fixed.
+For example, start on file 3 and press `Shift+↓` twice to select files
+3 through 5. Press `Shift+↑` once to shrink the selection to files 3 and 4.
+Keep going past file 3 to extend the range in the other direction.
+
+`Cmd+Shift+↑` and `Cmd+Shift+↓` have no effect. To keep a range and add
+another file, move to it with `Cmd+↑` or `Cmd+↓`, release `Cmd` and press
+`Space`. With a mouse, `Cmd+click` toggles an item and `Cmd+Shift+click`
+adds a range.
+
+#### Clear the selection
+
+Press `Esc` in a file list to clear **both panes in the active tab**.
+The outline stays in place, so you can press `Space` to select that row
+again. An open menu or dialog handles `Esc` first. While editing a text
+field, use the [text editing shortcuts](#text-editing).
+
+### Find files
+
+Choose **View → Find files…** or press `Cmd+F` to search from the active
+pane. Choose **This computer** or **The server**. The **In** field sets
+the starting folder. In **Name**, enter part of a name or a pattern such
+as `*.log`. Press `Return` in the name field or click **Search**. Switching
+sides stops the current search and clears its results but keeps the name
+pattern.
+
+The results scroll within the window. Drag a column divider to resize
+the columns. Find files remembers the proportions as you resize the window.
+Double-click a divider to restore the defaults.
+
+- Double-click a result or choose **Show in the list** to select it in its
+  folder. Use **Directory** to distinguish items with the same name.
+- Use `Cmd+click` to select several results. Right-click a selected row to
+  keep the group, or right-click a different row to act on that item alone.
+  **Copy full path** copies one path per line.
+- **Download here** copies server results to the open local folder.
+  **Upload here** copies local results to the open server folder.
+- To delete items permanently, choose **Delete** beside the transfer button
+  or in the context menu. Check the paths before confirming.
+  **Deleting a folder removes everything inside it**, including items that
+  did not match the search. If you select a folder and its contents, the
+  confirmation lists the folder once. Successfully deleted items disappear
+  from the results.
+- Press `Esc` to dismiss the context menu or cancel a deletion prompt.
+  With neither open, `Esc` closes Find files and stops any running search.
 
 ### Context menus
 
@@ -199,8 +277,8 @@ that folder. An outline around the whole list targets its current folder.
 
 You can also drag files and folders from Finder onto the remote list.
 Drop on a folder to upload into it, or on `..` to upload one level
-above the open remote folder. Dropping elsewhere
-in the window uploads to the open remote folder. Originals stay on your Mac.
+above the open remote folder. Dropping elsewhere in the window uploads to
+the open remote folder. Originals stay on your Mac.
 
 Both panes stay in their current folders. The `..` row is hidden at the
 root. If every row is a folder, aim for the left or right edge of the
@@ -428,17 +506,21 @@ Close Site Manager or dismiss any blocking dialog before using tab shortcuts.
 ### File lists
 
 Click a file list or press `Option+Tab` to focus it. While typing in a field,
-text editing takes precedence over file-list shortcuts.
+text editing takes precedence over file-list shortcuts. See the
+[step-by-step selection example](#select-separate-items).
 
 | Shortcut | Action |
 | --- | --- |
 | `Option+Tab` | Switch focus between the local and remote lists while connected. Each list keeps its selection. |
 | `Cmd+R` or `F5` | Refresh both panes. Each pane’s refresh button refreshes only that side. |
 | `Cmd+F` | Open Find files for the active pane. |
-| `↑` / `↓` | Move one item up / down. |
+| `↑` / `↓` | Move one row and select only that item. |
 | `Page Up` / `Page Down` | Move up / down by 15 entries. |
 | `Home` / `End` | Jump to the first / last item. |
-| `Shift` + a movement key | Select a range. Add `Cmd` to keep the previous selection too. |
+| `Shift` + a movement key | Extend or shrink the selection from its starting row. |
+| `Cmd+↑` / `Cmd+↓` | Move the thin blue focus outline without changing the selection. |
+| `Space` | Select or deselect the focused item after releasing `Cmd`. |
+| `Esc` | Clear the selections in both panes of the active tab. The focused row stays in place. |
 | Type the start of a name | Select the first visible match, ignoring case. Pause for a second to start a new prefix. |
 | `Cmd+A` | Select all visible entries, respecting the filter. |
 | `Cmd+click` | Toggle one item. Also works in search results. |
@@ -464,6 +546,7 @@ text editing takes precedence over file-list shortcuts.
 | `Return` in **File changed** | Upload the changed file. |
 | `Esc` in **File changed** | Skip this upload and keep watching for saves. |
 | `Return` in a message dialog | Acknowledge the message. |
+| `Esc` in Find files | Dismiss an open menu or deletion prompt first. Otherwise stop searching and close the window. |
 | `Esc` in Settings | Close Settings. |
 | `Esc` in Site Manager | Dismiss an open menu or deletion prompt first. Otherwise save pending edits and close. |
 | `Esc` in a move conflict | Stop the current item and the rest of this move. |

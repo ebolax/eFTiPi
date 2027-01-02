@@ -1,6 +1,7 @@
 //! The main window, laid out as FileZilla's: the Quickconnect bar, the
 //! message log, the local and the remote side, and the transfer queue.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use egui::{Color32, RichText, Ui};
@@ -174,6 +175,7 @@ enum Dialog {
     },
     Delete {
         side: Side,
+        search_dirs: Option<BTreeSet<String>>,
         names: Vec<String>,
     },
     Chmod {
@@ -777,6 +779,13 @@ impl App {
                     }
                 }
                 Event::MoveConflict(pending) => self.tab.move_conflicts.push_back(*pending),
+                Event::SearchDeleted { path, is_dir } => {
+                    if let Some(search) = &mut self.search
+                        && search.matches_server(self.tab.connection.as_ref())
+                    {
+                        search.remove_result(&path, is_dir);
+                    }
+                }
                 Event::Changed(dir) => {
                     if dir == self.tab.remote.path {
                         self.list_remote(dir);
@@ -916,6 +925,7 @@ impl App {
             }
             Action::Delete(names) => {
                 self.dialog = Some(Dialog::Delete {
+                    search_dirs: None,
                     side: Side::Local,
                     names,
                 })
@@ -988,6 +998,7 @@ impl App {
             }
             Action::Delete(names) => {
                 self.dialog = Some(Dialog::Delete {
+                    search_dirs: None,
                     side: Side::Remote,
                     names,
                 })
@@ -2386,7 +2397,7 @@ impl App {
                         }
                     });
                 }
-                Dialog::Delete { side, names } => {
+                Dialog::Delete { side, names, search_dirs } => {
                     let what = if names.len() == 1 {
                         format!("“{}”", names[0])
                     } else {
@@ -2396,11 +2407,16 @@ impl App {
                         Side::Local => "from this computer",
                         Side::Remote => "from the server",
                     };
+                    let warning = match search_dirs {
+                        Some(dirs) if dirs.is_empty() => "",
+                        Some(_) => " Folders and all their contents will be deleted, including items outside the search results.",
+                        None => " Directories go with everything in them.",
+                    };
                     header(
                         ui,
                         Icon::Trash,
                         "Delete",
-                        &format!("Delete {what} {where_}? Directories go with everything in them. This can't be undone."),
+                        &format!("Delete {what} {where_}?{warning} This can't be undone."),
                     );
                     if names.len() > 1 {
                         theme::card(ui.style()).show(ui, |ui| {
@@ -2412,7 +2428,11 @@ impl App {
                                 };
                                 for name in names.iter() {
                                     ui.horizontal(|ui| {
-                                        let icon = if pane.row(name).is_some_and(|r| r.is_dir) {
+                                        let is_dir = search_dirs.as_ref().map_or_else(
+                                            || pane.row(name).is_some_and(|r| r.is_dir),
+                                            |dirs| dirs.contains(name),
+                                        );
+                                        let icon = if is_dir {
                                             Icon::Folder
                                         } else {
                                             Icon::for_file(name)
@@ -2427,7 +2447,14 @@ impl App {
                     buttons(ui, |ui| {
                         if ui.add(theme::danger_button("Delete")).clicked() || enter {
                             let (side, names) = (*side, names.clone());
-                            then = Some(Box::new(move |app: &mut Self| app.delete(side, &names)));
+                            let search_dirs = search_dirs.take();
+                            then = Some(Box::new(move |app: &mut Self| {
+                                if let Some(dirs) = search_dirs {
+                                    app.delete_found(side, names, dirs);
+                                } else {
+                                    app.delete(side, &names);
+                                }
+                            }));
                             keep = false;
                         }
                         if ui.add(theme::secondary_button("Cancel")).clicked() {
@@ -2883,7 +2910,10 @@ impl App {
                     })
                     .collect();
                 if let Some(session) = &self.tab.session {
-                    session.send(Command::Delete(targets));
+                    session.send(Command::Delete {
+                        targets,
+                        from_search: false,
+                    });
                 }
             }
         }
@@ -2901,27 +2931,31 @@ impl App {
         }
     }
 
-    /// The keys of the pane in focus. `typing`: a text field had the keys
-    /// as the frame began (its Enter isn't the pane's).
-    fn keys(&mut self, ctx: &egui::Context, typing: bool) {
-        if typing
+    /// A field or popup can close this frame. Don't reuse its last key.
+    fn keys(&mut self, ctx: &egui::Context, keyboard_was_busy: bool) {
+        if keyboard_was_busy
             || ctx.egui_wants_keyboard_input()
-            || self.dialog.is_some()
-            || self.site_manager.is_some()
+            || self.menu_blocked()
+            || egui::Popup::is_any_open(ctx)
+            || !ctx.memory(|m| m.is_above_modal_layer(egui::LayerId::background()))
         {
             return;
         }
+        if self.search.is_none()
+            && !egui::DragAndDrop::has_any_payload(ctx)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.tab.local.clear_selection();
+            self.tab.remote.clear_selection();
+            ctx.request_repaint();
+            return;
+        }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::Tab)) {
-            if !self.menu_blocked()
-                && !egui::Popup::is_any_open(ctx)
-                && ctx.memory(|m| m.is_above_modal_layer(egui::LayerId::background()))
-            {
-                self.tab.focus = match self.tab.focus {
-                    Side::Local if self.tab.state == ConnState::Connected => Side::Remote,
-                    _ => Side::Local,
-                };
-                ctx.request_repaint();
-            }
+            self.tab.focus = match self.tab.focus {
+                Side::Local if self.tab.state == ConnState::Connected => Side::Remote,
+                _ => Side::Local,
+            };
+            ctx.request_repaint();
             return;
         }
         if ctx.input_mut(|i| {
@@ -3350,7 +3384,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let typing = ctx.egui_wants_keyboard_input();
+        let keyboard_was_busy = ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(&ctx);
         self.poll_open_files();
         self.poll_background(&ctx);
         self.poll_session(&ctx);
@@ -3469,7 +3503,7 @@ impl eframe::App for App {
         self.settings_ui(&ctx);
         if !self.settings_open && self.master.is_none() && self.tab.move_conflicts.is_empty() {
             self.tab_keys(&ctx);
-            self.keys(&ctx, typing);
+            self.keys(&ctx, keyboard_was_busy);
         }
         self.site_manager_ui(&ctx);
         self.search_ui(&ctx);

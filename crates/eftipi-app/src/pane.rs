@@ -97,8 +97,9 @@ pub struct Pane {
     pub message: Option<String>,
     pub busy: bool,
     selected: BTreeSet<String>,
-    /// Where a shift-click selection starts.
+    /// Shift keeps the anchor fixed and moves the other end of the range.
     anchor: Option<usize>,
+    cursor: Option<usize>,
     sort: SortBy,
     ascending: bool,
     pub filter: String,
@@ -128,6 +129,7 @@ impl Pane {
             busy: false,
             selected: BTreeSet::new(),
             anchor: None,
+            cursor: None,
             sort: SortBy::Name,
             ascending: true,
             filter: String::new(),
@@ -148,7 +150,7 @@ impl Pane {
         if path != self.path {
             self.origin = Arc::new(());
             self.selected.clear();
-            self.anchor = None;
+            self.set_anchor(None);
             self.filter.clear();
             self.scroll_to = Some(ScrollTarget::Top);
         } else {
@@ -172,9 +174,15 @@ impl Pane {
         if let Some(position) = visible.iter().position(|&i| self.rows[i].name == name) {
             self.selected.clear();
             self.selected.insert(name.to_owned());
-            self.anchor = Some(position);
+            self.set_anchor(Some(position));
             self.scroll_to = Some(ScrollTarget::Entry(position));
         }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected.clear();
+        self.anchor = self.cursor;
+        self.typed.clear();
     }
 
     /// The keys of a file list: arrows, Page Up/Down, Home/End (Shift
@@ -197,7 +205,7 @@ impl Pane {
         if visible.is_empty() {
             return actions;
         }
-        let (moves, enter, typed, shift, command, time) = ctx.input(|i| {
+        let (moves, enter, space, typed, shift, command, time) = ctx.input(|i| {
             let mut moves: Vec<isize> = Vec::new();
             for (key, step) in [
                 (Key::ArrowDown, 1),
@@ -215,13 +223,25 @@ impl Pane {
                 .events
                 .iter()
                 .filter_map(|e| match e {
-                    egui::Event::Text(t) => Some(t.clone()),
+                    egui::Event::Text(t) if t != " " => Some(t.clone()),
                     _ => None,
                 })
                 .collect();
             (
                 moves,
                 i.key_pressed(Key::Enter),
+                i.modifiers.is_none()
+                    && i.events.iter().any(|event| {
+                        matches!(
+                            event,
+                            egui::Event::Key {
+                                key: Key::Space,
+                                pressed: true,
+                                repeat: false,
+                                ..
+                            }
+                        )
+                    }),
                 typed,
                 i.modifiers.shift,
                 i.modifiers.command,
@@ -230,29 +250,31 @@ impl Pane {
         });
         let last = visible.len() as isize - 1;
         for step in moves {
-            let from = self.anchor.map_or(-1, |a| a as isize);
+            let from = self.cursor.map_or(-1, |a| a as isize);
             let to = if from < 0 && step > 0 {
                 0
             } else {
                 (from + step).clamp(0, last)
             } as usize;
-            if shift {
-                let start = self.anchor.unwrap_or(to);
-                if !command {
-                    self.selected.clear();
+            if command && step.abs() == 1 {
+                if shift {
+                    continue;
                 }
-                let (a, b) = (start.min(to), start.max(to));
-                for &i in &visible[a..=b] {
-                    self.selected.insert(self.rows[i].name.clone());
-                }
-                // The selection grows from where it started.
-                self.anchor = Some(to);
+                self.set_anchor(Some(to));
+            } else if shift {
+                self.extend_selection(to, command, &visible);
             } else {
                 self.selected.clear();
                 self.selected.insert(self.rows[visible[to]].name.clone());
-                self.anchor = Some(to);
+                self.set_anchor(Some(to));
             }
             self.scroll_to = Some(ScrollTarget::Entry(to));
+        }
+        if space {
+            let position = self.cursor.unwrap_or(0).min(visible.len() - 1);
+            self.click(visible[position], egui::Modifiers::COMMAND, &visible);
+            self.scroll_to = Some(ScrollTarget::Entry(position));
+            self.typed.clear();
         }
         let typed: String = typed.chars().filter(|c| !c.is_control()).collect();
         if !typed.is_empty() && !command {
@@ -286,6 +308,7 @@ impl Pane {
         self.origin = Arc::new(());
         self.rows.clear();
         self.selected.clear();
+        self.set_anchor(None);
         self.message = Some(message.into());
         self.busy = false;
     }
@@ -585,10 +608,7 @@ impl Pane {
             LOCAL_COLUMNS
         };
         let id = egui::Id::new(("file-column-ratios", remote));
-        let ratios = ui.data_mut(|data| data.get_persisted::<Vec<f32>>(id));
-        let gap = ui.spacing().item_spacing.x;
-        let available = ui.available_width() - gap * (columns.len() - 1) as f32;
-        let widths = column_widths(columns, ratios.as_deref(), available);
+        let widths = table_widths(ui, id, columns);
         let origin = ui.cursor().min;
         let mut table = TableBuilder::new(ui)
             .id_salt(("pane", remote))
@@ -606,7 +626,7 @@ impl Pane {
             Some(ScrollTarget::Menu) if enabled => {
                 let selected = |&i: &usize| self.selected.contains(&self.rows[i].name);
                 menu_row = self
-                    .anchor
+                    .cursor
                     .filter(|&pos| visible.get(pos).is_some_and(selected))
                     .or_else(|| visible.iter().position(selected))
                     .map(|pos| pos + offset);
@@ -643,6 +663,7 @@ impl Pane {
         let rows = &self.rows;
         let marks = &self.marks;
         let side = self.side;
+        let mut focused_row = None;
         let mut hovered_folder = None;
         let mut drop_target = |response: &egui::Response, name: &str| {
             if enabled
@@ -789,6 +810,9 @@ impl Pane {
                         });
                     }
                     let response = row.response();
+                    if enabled && self.focused && self.cursor == Some(row.index() - offset) {
+                        focused_row = Some(response.rect);
+                    }
                     if entry.is_dir {
                         drop_target(&response, &entry.name);
                     }
@@ -819,6 +843,14 @@ impl Pane {
                 });
             });
 
+        if let Some(rect) = focused_row {
+            ui.painter().with_clip_rect(body.inner_rect).rect_stroke(
+                rect,
+                2,
+                egui::Stroke::new(1.0, theme::ACCENT),
+                egui::StrokeKind::Inside,
+            );
+        }
         if scroll != 0.0 {
             let max = (body.content_size.y - body.inner_rect.height()).max(0.0);
             let next = (body.state.offset.y + scroll).clamp(0.0, max);
@@ -872,7 +904,7 @@ impl Pane {
             if !self.selected.contains(&self.rows[index].name) {
                 self.selected.clear();
                 self.selected.insert(self.rows[index].name.clone());
-                self.anchor = visible.iter().position(|&i| i == index);
+                self.set_anchor(visible.iter().position(|&i| i == index));
             }
         }
         if let Some((_, response)) = dragged {
@@ -893,19 +925,30 @@ impl Pane {
         hovered_folder
     }
 
+    fn set_anchor(&mut self, position: Option<usize>) {
+        self.anchor = position;
+        self.cursor = position;
+    }
+
+    fn extend_selection(&mut self, to: usize, additive: bool, visible: &[usize]) {
+        let start = self.anchor.filter(|&pos| pos < visible.len()).unwrap_or(to);
+        self.anchor = Some(start);
+        self.cursor = Some(to);
+        if !additive {
+            self.selected.clear();
+        }
+        for &i in &visible[start.min(to)..=start.max(to)] {
+            self.selected.insert(self.rows[i].name.clone());
+        }
+    }
+
     fn click(&mut self, index: usize, modifiers: egui::Modifiers, visible: &[usize]) {
         let position = visible.iter().position(|&i| i == index);
         let name = self.rows[index].name.clone();
         if modifiers.shift
-            && let (Some(anchor), Some(position)) = (self.anchor, position)
+            && let Some(position) = position
         {
-            if !modifiers.command {
-                self.selected.clear();
-            }
-            let (from, to) = (anchor.min(position), anchor.max(position));
-            for &i in &visible[from..=to.min(visible.len() - 1)] {
-                self.selected.insert(self.rows[i].name.clone());
-            }
+            self.extend_selection(position, modifiers.command, visible);
             return;
         }
         if modifiers.command {
@@ -916,7 +959,7 @@ impl Pane {
             self.selected.clear();
             self.selected.insert(name);
         }
-        self.anchor = position;
+        self.set_anchor(position);
     }
 
     pub fn select_all(&mut self) {
@@ -1169,6 +1212,13 @@ const REMOTE_COLUMNS: &[(f32, f32)] = &[
     (15.0, 94.0),
 ];
 
+pub(crate) fn table_widths(ui: &Ui, id: egui::Id, columns: &[(f32, f32)]) -> Vec<f32> {
+    let ratios = ui.data_mut(|data| data.get_persisted::<Vec<f32>>(id));
+    let gap = ui.spacing().item_spacing.x;
+    let available = ui.available_width() - gap * (columns.len() - 1) as f32;
+    column_widths(columns, ratios.as_deref(), available)
+}
+
 fn column_widths(columns: &[(f32, f32)], saved: Option<&[f32]>, mut space: f32) -> Vec<f32> {
     let saved =
         saved.filter(|r| r.len() == columns.len() && r.iter().all(|x| x.is_finite() && *x > 0.0));
@@ -1218,7 +1268,7 @@ fn resize_columns(columns: &[(f32, f32)], widths: &mut [f32], divider: usize, de
     }
 }
 
-fn column_dividers(
+pub(crate) fn column_dividers(
     ui: &mut Ui,
     id: egui::Id,
     origin: egui::Pos2,

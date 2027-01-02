@@ -232,6 +232,334 @@ fn right_click_at(h: &mut Harness<'_, App>, pos: egui::Pos2) {
     h.run_steps(3);
 }
 
+fn search_for_text_files(h: &mut Harness<'_, App>) {
+    h.query_all_by_role(egui::accesskit::Role::TextInput)
+        .last()
+        .unwrap()
+        .click();
+    h.run_steps(2);
+    h.event(egui::Event::Text("*.txt".into()));
+    h.run_steps(2);
+    h.get_by_label("Search").click();
+    for _ in 0..100 {
+        h.step();
+        if h.query_by_label("Found 2").is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(h.query_by_label("Found 2").is_some());
+}
+
+fn request_search_delete(h: &mut Harness<'_, App>, name: &str) {
+    h.get_by_label(name).click_secondary();
+    h.run_steps(3);
+    let menu = h.get_by_label("Copy full path").rect();
+    h.query_all_by_label("Delete")
+        .min_by_key(|node| (node.rect().center() - menu.center()).length_sq() as i32)
+        .unwrap()
+        .click();
+    h.run_steps(3);
+    assert!(matches!(
+        h.state().dialog,
+        Some(Dialog::Delete {
+            search_dirs: Some(_),
+            ..
+        })
+    ));
+}
+
+#[test]
+fn find_files_delete_folders() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for side in [Side::Local, Side::Remote] {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("base");
+        let folder = base.join("nested/archive.txt");
+        fs::create_dir_all(folder.join("sub")).unwrap();
+        fs::write(folder.join("sub/match.txt"), "match").unwrap();
+        fs::write(folder.join("other.bin"), "not a match").unwrap();
+        fs::write(base.join("nested/archive.txt.bak"), "keep").unwrap();
+        let mut h = harness(true);
+        let _server = if side == Side::Remote {
+            h.state_mut().list_local(root.path());
+            let server = TestServer::start(&base, &root.path().join("known_hosts"));
+            connect(&mut h, &server);
+            Some(server)
+        } else {
+            h.state_mut().list_local(&base);
+            None
+        };
+        h.state_mut().tab.focus = side;
+        h.state_mut().open_search();
+        h.run_steps(6);
+        search_for_text_files(&mut h);
+        request_search_delete(&mut h, "archive.txt");
+        h.key_press(egui::Key::Escape);
+        h.run_steps(4);
+        assert!(folder.join("other.bin").exists());
+        assert!(h.query_by_label("Found 2").is_some());
+
+        // Replacing the folder with a link while confirmation is open
+        // must not redirect a recursive deletion.
+        request_search_delete(&mut h, "archive.txt");
+        let original = folder.with_file_name("original");
+        fs::rename(&folder, &original).unwrap();
+        std::os::unix::fs::symlink("original", &folder).unwrap();
+        h.key_press(egui::Key::Enter);
+        wait(&mut h, "changed search result", |app| {
+            app.log
+                .iter()
+                .any(|line| line.kind == LogKind::Error && line.text.contains("archive.txt"))
+        });
+        assert!(folder.is_symlink());
+        assert!(original.join("other.bin").exists());
+        fs::remove_file(&folder).unwrap();
+        fs::rename(original, &folder).unwrap();
+        h.run_steps(4);
+
+        // Include both a directory and one of its descendants.
+        h.get_by_label("match.txt")
+            .click_modifiers(egui::Modifiers::COMMAND);
+        h.run_steps(3);
+        h.get_by_label("Delete").click();
+        h.run_steps(3);
+        let Some(Dialog::Delete {
+            names,
+            search_dirs: Some(dirs),
+            ..
+        }) = &h.state().dialog
+        else {
+            panic!("missing folder confirmation");
+        };
+        assert_eq!(names.len(), 1);
+        assert!(dirs.contains(&names[0]));
+        assert!(names[0].ends_with("/nested/archive.txt"));
+        h.key_press(egui::Key::Enter);
+        for _ in 0..100 {
+            h.step();
+            if h.query_by_label("Found 0").is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!folder.exists());
+        assert!(base.join("nested/archive.txt.bak").exists());
+        assert!(h.query_by_label("Found 0").is_some());
+        assert!(h.query_by_label("match.txt").is_none());
+    }
+}
+
+#[test]
+fn find_files_delete_local() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = tempfile::tempdir().unwrap();
+    let sub = root.path().join("nested");
+    fs::create_dir(&sub).unwrap();
+    fs::write(root.path().join("first.txt"), "keep").unwrap();
+    fs::write(sub.join("first.txt"), "one").unwrap();
+    fs::write(sub.join("second.txt"), "two").unwrap();
+    let mut h = harness(true);
+    h.state_mut().list_local(&sub);
+    h.state_mut().open_search();
+    h.state_mut().list_local(root.path());
+    h.run_steps(6);
+    search_for_text_files(&mut h);
+    request_search_delete(&mut h, "second.txt");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(4);
+    assert!(sub.join("second.txt").exists());
+    assert!(h.state().dialog.is_none());
+    assert!(h.query_by_label("Found 2").is_some());
+    // A file replaced with a directory must never be removed recursively.
+    request_search_delete(&mut h, "second.txt");
+    fs::remove_file(sub.join("second.txt")).unwrap();
+    fs::create_dir(sub.join("second.txt")).unwrap();
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    assert!(sub.join("second.txt").is_dir());
+    assert!(h.query_by_label("Found 2").is_some());
+    let other = root.path().join("other");
+    fs::create_dir(&other).unwrap();
+    h.state_mut().list_local(&other);
+    h.run_steps(3);
+    request_search_delete(&mut h, "first.txt");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    assert!(!sub.join("first.txt").exists());
+    assert!(root.path().join("first.txt").exists());
+    assert!(h.query_by_label("Found 1").is_some());
+}
+
+#[test]
+fn find_files_delete_remote() {
+    use egui_kittest::kittest::NodeT;
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = tempfile::tempdir().unwrap();
+    let served = root.path().join("served");
+    fs::create_dir_all(served.join("nested")).unwrap();
+    fs::write(served.join("nested/first.txt"), "one").unwrap();
+    fs::write(served.join("nested/second.txt"), "two").unwrap();
+    let server = TestServer::start(&served, &root.path().join("known_hosts"));
+    let mut h = harness(true);
+    h.state_mut().list_local(root.path());
+    connect(&mut h, &server);
+    h.state_mut().tab.focus = Side::Remote;
+    h.state_mut().open_search();
+    h.run_steps(6);
+    search_for_text_files(&mut h);
+    fs::write(served.join("second.txt"), "keep").unwrap();
+    let download = h.get_by_label("Download here").rect();
+    let delete = h.get_by_label("Delete").rect();
+    assert!(delete.left() > download.right());
+    assert!((delete.center().y - download.center().y).abs() < 1.0);
+    assert!(h.get_by_label("Delete").accesskit_node().is_disabled());
+    h.get_by_label("second.txt").click();
+    h.run_steps(3);
+    h.get_by_label("Delete").click();
+    h.run_steps(3);
+    assert!(served.join("nested/second.txt").exists());
+    assert!(
+        matches!(&h.state().dialog, Some(Dialog::Delete { names, .. }) if names == &["/nested/second.txt"])
+    );
+    h.key_press(egui::Key::Enter);
+    for _ in 0..100 {
+        h.step();
+        if h.query_by_label("Found 1").is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(h.query_by_label("Found 1").is_some());
+    assert!(h.query_by_label("second.txt").is_none());
+    assert!(!served.join("nested/second.txt").exists());
+    assert!(served.join("second.txt").exists());
+    request_search_delete(&mut h, "first.txt");
+    h.state_mut().disconnect();
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    assert!(served.join("nested/first.txt").exists());
+}
+
+#[test]
+fn find_files_download_from_context_menu() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = tempfile::tempdir().unwrap();
+    let served = root.path().join("served");
+    let local = root.path().join("local");
+    fs::create_dir_all(served.join("nested")).unwrap();
+    fs::create_dir(&local).unwrap();
+    fs::write(served.join("nested/first.txt"), "one").unwrap();
+    fs::write(served.join("nested/second.txt"), "two").unwrap();
+    let server = TestServer::start(&served, &root.path().join("known_hosts"));
+    let mut h = harness(true);
+    h.state_mut().list_local(&local);
+    connect(&mut h, &server);
+    h.state_mut().tab.focus = Side::Remote;
+    h.state_mut().open_search();
+    h.run_steps(6);
+    search_for_text_files(&mut h);
+    h.get_by_label("first.txt").click();
+    h.run_steps(2);
+    h.get_by_label("second.txt").click_secondary();
+    h.run_steps(3);
+    h.query_all_by_label("Download here")
+        .min_by_key(|n| n.rect().top() as i32)
+        .unwrap()
+        .click();
+    wait(&mut h, "download search result", |app| {
+        app.tab
+            .transfers
+            .queue()
+            .items
+            .iter()
+            .any(|i| i.state == State::Done)
+    });
+    assert_eq!(fs::read(local.join("second.txt")).unwrap(), b"two");
+    assert!(!local.join("first.txt").exists());
+    h.get_by_label("This computer").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Found 2").is_none());
+    assert!(h.query_by_label("Upload here").is_some());
+}
+
+#[test]
+fn find_files_columns_scale_and_resize() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = harness_with_step(true, 1.0 / 60.0);
+    h.state_mut().tab.local.set_listing("/".into(), vec![]);
+    h.state_mut().open_search();
+    h.run_steps(6);
+    let window = |h: &Harness<'_, App>| {
+        h.ctx
+            .memory(|m| m.area_rect(egui::Id::new("find-files")).unwrap())
+    };
+    let initial = window(&h);
+    let corner = initial.right_bottom() - egui::vec2(2.0, 2.0);
+    drag(
+        &mut h,
+        corner,
+        corner + egui::vec2(783.0 - initial.width(), 0.0),
+    );
+    let resized = window(&h);
+    assert!(resized.width() > initial.width());
+    let directory = h.get_by_label("Directory").rect();
+    for (label, expected) in [("Directory", 258.0), ("Size", 443.0), ("Modified", 562.0)] {
+        let header = h
+            .query_all_by_label(label)
+            .find(|n| (n.rect().center().y - directory.center().y).abs() < 1.0)
+            .unwrap();
+        let offset = header.rect().left() - resized.left();
+        assert!(
+            (offset - expected).abs() < 4.0,
+            "{label}: {offset}, window {resized:?}"
+        );
+    }
+    let divider = directory.left_center() - egui::vec2(3.5, 0.0);
+    drag(&mut h, divider, divider + egui::vec2(30.0, 0.0));
+    assert!((h.get_by_label("Directory").rect().left() - directory.left() - 30.0).abs() < 1.5);
+}
+
+#[test]
+fn find_files_window_and_context_menu() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = tempfile::tempdir().unwrap();
+    let sub = root.path().join("nested");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("first.txt"), "one").unwrap();
+    fs::write(sub.join("second.txt"), "two").unwrap();
+    let mut h = harness(true);
+    h.state_mut().list_local(root.path());
+    h.state_mut().open_search();
+    h.run_steps(6);
+    let footer = h.get_by_label("Show in the list").rect().bottom();
+    h.run_steps(32);
+    assert!((h.get_by_label("Show in the list").rect().bottom() - footer).abs() < 2.0);
+    assert!(footer - h.get_by_label("This computer").rect().top() < 400.0);
+    search_for_text_files(&mut h);
+    h.get_by_label("first.txt").click();
+    h.run_steps(2);
+    h.get_by_label("second.txt").click_secondary();
+    h.run_steps(3);
+    assert!(h.query_by_label("Copy full path").is_some());
+    assert_eq!(h.query_all_by_label("Upload here").count(), 2);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_label("Copy full path").is_none());
+    assert!(h.state().search.is_some());
+    h.get_by_label("second.txt").click_secondary();
+    h.run_steps(3);
+    h.query_all_by_label("Show in the list")
+        .min_by_key(|n| n.rect().top() as i32)
+        .unwrap()
+        .click();
+    h.run_steps(3);
+    assert_eq!(h.state().tab.local.selected(), ["second.txt"]);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.state().search.is_none());
+}
+
 #[test]
 fn file_context_menu_in_empty_space() {
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -265,6 +593,126 @@ fn file_context_menu_in_empty_space() {
         assert_eq!(h.state().tab.local.selected(), ["notes.md"]);
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn shift_arrows_extend_and_shrink_both_file_panes() {
+    use egui::{Key, Modifiers};
+
+    let dir = tempfile::tempdir().unwrap();
+    let files = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"];
+    for file in files {
+        fs::write(dir.path().join(file), "").unwrap();
+    }
+    let mut h = harness(true);
+    h.state_mut().list_local(dir.path());
+    let tab = &mut h.state_mut().tab;
+    tab.remote.set_listing("/".into(), tab.local.rows.clone());
+    tab.state = ConnState::Connected;
+    for side in [Side::Local, Side::Remote] {
+        let tab = &mut h.state_mut().tab;
+        tab.focus = side;
+        match side {
+            Side::Local => tab.local.select("c.txt"),
+            Side::Remote => tab.remote.select("c.txt"),
+        }
+        h.run_steps(3);
+        let mut check = |modifiers, key, expected: &[&str]| {
+            h.key_press_modifiers(modifiers, key);
+            h.run_steps(2);
+            let tab = &h.state().tab;
+            let pane = match side {
+                Side::Local => &tab.local,
+                Side::Remote => &tab.remote,
+            };
+            assert_eq!(pane.selected(), expected, "{side:?} {key:?}");
+        };
+        check(Modifiers::SHIFT, Key::ArrowDown, &files[2..4]);
+        check(Modifiers::SHIFT, Key::ArrowDown, &files[2..]);
+        check(Modifiers::SHIFT, Key::ArrowUp, &files[2..4]);
+        check(Modifiers::SHIFT, Key::ArrowUp, &files[2..3]);
+        check(Modifiers::SHIFT, Key::ArrowUp, &files[1..3]);
+        check(Modifiers::SHIFT, Key::ArrowUp, &files[..3]);
+        check(Modifiers::NONE, Key::ArrowDown, &files[1..2]);
+        check(Modifiers::SHIFT, Key::End, &files[1..]);
+        check(Modifiers::SHIFT, Key::Home, &files[..2]);
+        check(Modifiers::COMMAND | Modifiers::SHIFT, Key::End, &files);
+    }
+}
+
+#[test]
+fn keyboard_non_adjacent_selection_in_both_panes() {
+    use egui::{Key, Modifiers};
+
+    let dir = tempfile::tempdir().unwrap();
+    for file in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
+        fs::write(dir.path().join(file), "").unwrap();
+    }
+    let mut h = harness(true);
+    h.state_mut().list_local(dir.path());
+    let tab = &mut h.state_mut().tab;
+    tab.remote.set_listing("/".into(), tab.local.rows.clone());
+    tab.state = ConnState::Connected;
+    h.run_steps(4);
+
+    for side in [Side::Local, Side::Remote] {
+        h.state_mut().tab.focus = side;
+        let selected = |h: &Harness<'_, App>| match side {
+            Side::Local => h.state().tab.local.selected(),
+            Side::Remote => h.state().tab.remote.selected(),
+        };
+        h.key_press(Key::ArrowDown);
+        h.run_steps(3);
+        for (label, expected) in [
+            ("c.txt", &["a.txt"][..]),
+            ("e.txt", &["a.txt", "c.txt"][..]),
+        ] {
+            for _ in 0..2 {
+                h.key_press_modifiers(Modifiers::COMMAND, Key::ArrowDown);
+                h.run_steps(3);
+            }
+            assert_eq!(selected(&h), expected);
+            let pos = h
+                .query_all_by_label(label)
+                .nth(usize::from(side == Side::Remote))
+                .unwrap()
+                .rect()
+                .center();
+            assert!(
+                h.output().shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Rect(r) if r.stroke.color == theme::ACCENT && r.stroke.width == 1.0
+                        && r.rect.height() < 32.0 && r.rect.contains(pos)
+                )),
+                "no focus outline on {side:?} {label}"
+            );
+            h.key_press(Key::Space);
+            h.run_steps(3);
+        }
+        assert_eq!(selected(&h), ["a.txt", "c.txt", "e.txt"]);
+        h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::ArrowUp);
+        h.run_steps(3);
+        assert_eq!(selected(&h), ["a.txt", "c.txt", "e.txt"]);
+        h.key_press(Key::Space);
+        h.run_steps(3);
+        assert_eq!(selected(&h), ["a.txt", "c.txt"]);
+        h.key_press_modifiers(Modifiers::COMMAND, Key::ArrowUp);
+        h.run_steps(3);
+        h.key_press(Key::Space);
+        h.run_steps(3);
+        assert_eq!(selected(&h), ["a.txt", "c.txt", "d.txt"]);
+    }
+    h.key_press_modifiers(Modifiers::SHIFT, Key::F10);
+    h.run_steps(4);
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert_eq!(h.state().tab.remote.selected().len(), 3);
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(h.state().tab.local.selected().is_empty());
+    assert!(h.state().tab.remote.selected().is_empty());
+    h.key_press(Key::Space);
+    h.run_steps(3);
+    assert_eq!(h.state().tab.remote.selected(), ["d.txt"]);
 }
 
 #[test]

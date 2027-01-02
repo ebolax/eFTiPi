@@ -761,6 +761,102 @@ fn folder_drop_root_has_no_parent() {
     assert!(h.query_by_label("Open with the system's app").is_some());
 }
 
+#[derive(Debug)]
+struct FinderFile(PathBuf);
+
+impl egui::DroppedFile for FinderFile {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        fs::read(&self.0).map_err(|e| e.to_string())
+    }
+}
+
+#[test]
+fn folder_drop_from_finder() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = tempfile::tempdir().unwrap();
+    let served = root.path().join("served");
+    let source = root.path().join("outside");
+    fs::create_dir_all(served.join("sub/images")).unwrap();
+    fs::create_dir_all(source.join("docs")).unwrap();
+    fs::write(source.join("docs/index"), "page").unwrap();
+    fs::write(source.join("note"), "text").unwrap();
+    let server = TestServer::start(&served, &root.path().join("known_hosts"));
+    let mut h = harness(true);
+    h.state_mut().list_local(root.path());
+    connect(&mut h, &server);
+    h.state_mut().remote_action(Action::Open("sub".into()));
+    wait(&mut h, "remote subfolder", |app| {
+        app.tab.remote.path == "/sub"
+    });
+    for (label, folder, names) in [
+        ("images", Some("images"), &["note", "docs"][..]),
+        ("..", Some(".."), &["note"][..]),
+        ("Name", None, &["note"][..]),
+    ] {
+        h.run_steps(4);
+        let pos = h
+            .query_all_by_label(label)
+            .map(|n| n.rect().center())
+            .max_by_key(|p| p.x as i32)
+            .unwrap();
+        h.input_mut()
+            .hovered_files
+            .push(egui::HoveredFile::default());
+        h.hover_at(pos);
+        h.run_steps(2);
+        assert_eq!(h.state().tab.remote.drop_folder.as_deref(), folder);
+        assert_eq!(drop_outline(&h, pos).height() < 40.0, folder.is_some());
+        h.input_mut().hovered_files.clear();
+        for name in names {
+            h.input_mut()
+                .dropped_files
+                .push(std::sync::Arc::new(FinderFile(source.join(name))));
+        }
+        h.run_steps(2);
+    }
+    wait(&mut h, "Finder uploads", |app| {
+        app.tab
+            .transfers
+            .queue()
+            .items
+            .iter()
+            .filter(|i| !i.is_dir && i.state == State::Done)
+            .count()
+            == 4
+    });
+    for name in ["sub/images/note", "note", "sub/note"] {
+        assert_eq!(fs::read(served.join(name)).unwrap(), b"text");
+    }
+    assert_eq!(
+        fs::read(served.join("sub/images/docs/index")).unwrap(),
+        b"page"
+    );
+    assert_eq!(h.state().tab.remote.path, "/sub");
+    assert!(source.join("docs/index").exists());
+
+    // A drop can arrive without a previous hover frame.
+    fs::write(source.join("note"), "changed").unwrap();
+    h.run_steps(3);
+    let images = h.get_by_label("images").rect().center();
+    h.hover_at(images);
+    h.input_mut()
+        .dropped_files
+        .push(std::sync::Arc::new(FinderFile(source.join("note"))));
+    wait(&mut h, "Finder upload conflict", |app| {
+        app.tab
+            .transfers
+            .queue()
+            .items
+            .iter()
+            .any(|i| i.remote == "/sub/images/note" && matches!(i.state, State::Asking(_)))
+    });
+    assert_eq!(fs::read(served.join("sub/images/note")).unwrap(), b"text");
+}
+
 #[test]
 fn folder_drop_parent_move_and_copy() {
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1041,6 +1137,20 @@ fn folder_drop_scroll_during_drag() {
         app.tab.local.row("local-0").is_none()
     });
     assert!(root.path().join("local-56/local-0").is_dir());
+
+    // Finder drags have no in-app mouse button press.
+    h.input_mut()
+        .hovered_files
+        .push(egui::HoveredFile::default());
+    h.hover_at(panel.center_bottom() - egui::vec2(0.0, 3.0));
+    h.run_steps(24);
+    assert!(h.state().tab.remote.drop_folder.is_none());
+    assert!(h.get_by_label("remote-3").rect().center().y < row.y - 10.0);
+    h.input_mut().hovered_files.clear();
+    h.run_steps(3);
+    let stopped = h.get_by_label("remote-3").rect().center();
+    h.run_steps(8);
+    assert_eq!(h.get_by_label("remote-3").rect().center(), stopped);
 }
 
 #[test]

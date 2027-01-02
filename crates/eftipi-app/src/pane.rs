@@ -433,8 +433,10 @@ impl Pane {
             .corner_radius(6)
             .inner_margin(egui::Margin::same(1));
         self.drop_folder = None;
+        let external = self.side == Side::Remote
+            && ui.input(|i| !i.raw.hovered_files.is_empty() || !i.raw.dropped_files.is_empty());
         let scroll = if enabled {
-            drag_scroll(ui, ui.available_rect_before_wrap(), row_pitch)
+            drag_scroll(ui, ui.available_rect_before_wrap(), row_pitch, external)
         } else {
             0.0
         };
@@ -447,14 +449,15 @@ impl Pane {
             egui::ScrollArea::horizontal()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    self.table(ui, enabled, row_pitch, scroll, &mut actions)
+                    self.table(ui, enabled, row_pitch, scroll, external, &mut actions)
                 })
                 .inner
         });
-        let Some(payload) = egui::DragAndDrop::payload::<DragPayload>(ui.ctx()) else {
+        let payload = egui::DragAndDrop::payload::<DragPayload>(ui.ctx());
+        if !external && payload.is_none() {
             return actions;
         };
-        let copy = payload.side != self.side;
+        let copy = external || payload.as_ref().is_some_and(|p| p.side != self.side);
         let rect = zone.response.rect;
         // Reserve the rim for the current directory, even in an all-folder list.
         // Include the pane padding but never reach into the opposite pane.
@@ -480,7 +483,9 @@ impl Pane {
             ui.painter()
                 .rect_stroke(rect, 6, accent, egui::StrokeKind::Inside);
         }
-        if ui.input(|i| i.pointer.any_released()) {
+        if let Some(payload) = payload
+            && ui.input(|i| i.pointer.any_released())
+        {
             egui::DragAndDrop::clear_payload(ui.ctx());
             if copy {
                 actions.push(Action::Dropped(
@@ -568,6 +573,7 @@ impl Pane {
         enabled: bool,
         row_pitch: f32,
         scroll: f32,
+        external: bool,
         actions: &mut Vec<Action>,
     ) -> Option<(String, egui::Rect)> {
         let visible = self.visible();
@@ -640,10 +646,14 @@ impl Pane {
         let mut hovered_folder = None;
         let mut drop_target = |response: &egui::Response, name: &str| {
             if enabled
-                && let Some(payload) = response.dnd_hover_payload::<DragPayload>()
-                && (payload.side != side
-                    || (Arc::ptr_eq(&payload.origin, &self.origin)
-                        && !payload.names.iter().any(|n| n == name)))
+                && ((external && response.contains_pointer())
+                    || response
+                        .dnd_hover_payload::<DragPayload>()
+                        .is_some_and(|payload| {
+                            payload.side != side
+                                || (Arc::ptr_eq(&payload.origin, &self.origin)
+                                    && !payload.names.iter().any(|n| n == name))
+                        }))
             {
                 hovered_folder = Some((name.to_owned(), response.interact_rect));
             }
@@ -949,8 +959,8 @@ fn legend(ui: &mut Ui) {
 
 /// egui disables wheel scrolling while a widget is dragged. Route the wheel
 /// to just the list under the pointer and give it priority over edge scrolling.
-fn drag_scroll(ui: &Ui, rect: egui::Rect, row_pitch: f32) -> f32 {
-    if !egui::DragAndDrop::has_payload_of_type::<DragPayload>(ui.ctx())
+fn drag_scroll(ui: &Ui, rect: egui::Rect, row_pitch: f32, external: bool) -> f32 {
+    if !external && !egui::DragAndDrop::has_payload_of_type::<DragPayload>(ui.ctx())
         || !ui
             .ctx()
             .rect_contains_pointer(ui.layer_id(), rect.expand2(DRAG_PADDING))
@@ -958,7 +968,7 @@ fn drag_scroll(ui: &Ui, rect: egui::Rect, row_pitch: f32) -> f32 {
         return 0.0;
     }
     ui.input_mut(|i| {
-        if !i.pointer.primary_down() {
+        if !i.pointer.primary_down() && i.raw.hovered_files.is_empty() {
             return 0.0;
         }
         let wheel = std::mem::take(&mut i.smooth_scroll_delta.y);

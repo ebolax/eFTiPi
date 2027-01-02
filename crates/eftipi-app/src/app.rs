@@ -1104,6 +1104,12 @@ impl App {
             self.log(LogKind::Error, "Connect to a server to upload".into());
             return;
         };
+        let pane = &self.tab.remote;
+        let target = pane
+            .drop_folder
+            .as_deref()
+            .map(|name| remote_drop_target(&pane.path, name));
+        let remote = target.as_deref().unwrap_or(&pane.path);
         let items = paths
             .into_iter()
             .filter_map(|local| {
@@ -1111,7 +1117,7 @@ impl App {
                 let name = local.file_name()?.to_string_lossy().into_owned();
                 Some(NewItem {
                     direction: Direction::Upload,
-                    remote: path::join(&self.tab.remote.path, &name),
+                    remote: path::join(remote, &name),
                     local,
                     is_dir: meta.is_dir(),
                     size: if meta.is_dir() { 0 } else { meta.len() },
@@ -3016,28 +3022,16 @@ impl App {
         }
 
         let hovered = ctx.input(|i| i.raw.hovered_files.len());
-        if hovered > 0 {
+        if hovered > 0 && connected {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        } else if hovered > 0 {
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Foreground,
                 egui::Id::new("file-drop"),
             ));
             let visuals = ctx.global_style().visuals.clone();
-            let (stroke, text) = if connected {
-                let what = if hovered == 1 {
-                    "the file".to_owned()
-                } else {
-                    format!("{hovered} files")
-                };
-                (
-                    theme::ACCENT,
-                    format!("Drop to upload {what} to {}", self.tab.remote.path),
-                )
-            } else {
-                (
-                    visuals.weak_text_color(),
-                    "Connect to a server to upload".to_owned(),
-                )
-            };
+            let stroke = visuals.weak_text_color();
+            let text = "Connect to a server to upload";
             let rect = remote.shrink(8.0);
             painter.rect_filled(rect, 6, visuals.extreme_bg_color.gamma_multiply(0.85));
             painter.rect_stroke(
@@ -3333,6 +3327,27 @@ fn panel_height(ui: &Ui, id: &str, saved: Option<f32>, default: f32) -> f32 {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        // winit reports Finder file paths but no drag-motion events. Sample
+        // AppKit even when the window is inactive, including the drop frame.
+        if input.hovered_files.is_empty() && input.dropped_files.is_empty() {
+            return;
+        }
+        if let Some(window) = input.viewport().inner_rect
+            && let Some(mtm) = objc2::MainThreadMarker::new()
+            && let Some(screen) = objc2_app_kit::NSScreen::screens(mtm).firstObject()
+        {
+            // winit uses the top left of the primary screen, AppKit the bottom left.
+            let mouse = objc2_app_kit::NSEvent::mouseLocation();
+            let pos = egui::pos2(
+                mouse.x as f32,
+                (screen.frame().size.height - mouse.y) as f32,
+            ) / ctx.zoom_factor()
+                - window.min.to_vec2();
+            input.events.push(egui::Event::PointerMoved(pos));
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let typing = ctx.egui_wants_keyboard_input();
@@ -3347,18 +3362,6 @@ impl eframe::App for App {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
 
-        // Files dropped from the desktop go up to the remote directory.
-        let dropped: Vec<PathBuf> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .map(|f| f.path().to_owned())
-                .filter(|p| !p.as_os_str().is_empty())
-                .collect()
-        });
-        if !dropped.is_empty() {
-            self.upload_paths(dropped);
-        }
         // Repaint while transfers run, for their progress.
         if self
             .all_items()
@@ -3436,6 +3439,18 @@ impl eframe::App for App {
                 self.tab.remote.ui(ui, "Remote site", connected, row_height)
             });
         self.drag_feedback(&ctx, local.response.rect, remote.response.rect, connected);
+        // Resolve the destination after hit-testing the current frame.
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_owned())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.upload_paths(dropped);
+        }
         let pressed = ctx.input(|i| i.pointer.any_pressed());
         if pressed && local.response.contains_pointer() {
             self.tab.focus = Side::Local;

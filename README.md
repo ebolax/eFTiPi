@@ -197,6 +197,11 @@ that folder. An outline around the whole list targets its current folder.
 | `..` in the other pane | Copy the selection into that pane’s parent folder. |
 | Column header, empty space or edge of the other list | Copy the selection into that pane’s current folder. |
 
+You can also drag files and folders from Finder onto the remote list.
+Drop on a folder to upload into it, or on `..` to upload one level
+above the open remote folder. Dropping elsewhere
+in the window uploads to the open remote folder. Originals stay on your Mac.
+
 Both panes stay in their current folders. The `..` row is hidden at the
 root. If every row is a folder, aim for the left or right edge of the
 other list until the entire list is outlined.
